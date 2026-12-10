@@ -1,0 +1,598 @@
+﻿[
+    {
+        "seq":  0,
+        "time":  1796701315293,
+        "surfaceOp":  "append",
+        "type":  "system/message",
+        "data":  {
+                     "turn":  0,
+                     "step":  0,
+                     "message":  {
+                                     "id":  "5bd1432c-c749-4c9a-9bef-26480f2a1444",
+                                     "content":  [
+                                                     {
+                                                         "type":  "text",
+                                                         "text":  "You are a coding agent running in the DeepSeek Harness Python backend. Work through tools, keep responses short, and state assumptions instead of guessing.\n\nEnvironment:\n- Working directory: D:\\notebook\\AIGC\\dsh-fastapi-vue3\\backend\n- Platform: Windows\n- Python: 3.11.9\n\nAvailable tools:\n- bash: Execute a shell command (`bash -c`, or `pwsh -Command` / `cmd /c` on Windows) and return its stdout/stderr. Each call runs in a fresh shell; pass `workdir` instead of using `cd`. Long output is truncated to its tail; the full output is saved to a file whose path is reported when available. Provide `description` before `command` in the arguments. Commands run under the session workspace; a command that cannot open a file it needs is a policy denial: do not retry another way.\n- edit: Edit an existing UTF-8 text file by replacing literal text.\n- glob: Find files, not directories, whose paths match a glob pattern, including hidden and ignored files. Returns up to 100 paths in modification-time order; a larger result keeps the first paths and reports where the complete list was saved.\n- grep: Search file contents with a regular expression. Returns matching lines with line numbers, grouped by file. Returns up to 250 matches; a larger result reports where the complete match list was saved.\n- read: Read a UTF-8 text file and return line-numbered content.\n- todo_write: Record and update a task list to plan multi-step work and show progress; skip it for trivial single-step tasks. Add one todo per concrete step before you start. While work remains, keep exactly one todo `in_progress`. Mark each todo `completed` as soon as it is done.\n- web_fetch: Fetch one URL and return its readable text content.\n- web_search: Search the web for current information. Returns an optional summary answer and a list of source URLs.\n- write: Create or fully replace a UTF-8 text file."
+                                                     }
+                                                 ],
+                                     "source":  {
+                                                    "kind":  "system-prompt"
+                                                },
+                                     "role":  "system"
+                                 }
+                 }
+    },
+    {
+        "seq":  1,
+        "time":  1796701315293,
+        "type":  "turn/start",
+        "data":  {
+                     "turn":  1
+                 }
+    },
+    {
+        "seq":  2,
+        "time":  1796701315293,
+        "surfaceOp":  "append",
+        "type":  "user/message",
+        "data":  {
+                     "id":  "edb01b65-5b02-4f99-a8cc-9cbef17faad9",
+                     "content":  [
+                                     {
+                                         "type":  "text",
+                                         "text":  "????????,??? .probe-fs/a.txt,?? grep hello,?? web_fetch ?????"
+                                     }
+                                 ],
+                     "source":  {
+                                    "kind":  "user"
+                                },
+                     "role":  "user"
+                 }
+    },
+    {
+        "seq":  3,
+        "time":  1796701315293,
+        "type":  "step/start",
+        "data":  {
+                     "turn":  1,
+                     "step":  1
+                 }
+    },
+    {
+        "seq":  4,
+        "time":  1796701315293,
+        "type":  "request/header",
+        "data":  {
+                     "header":  {
+                                    "config":  {
+                                                   "provider":  "mock",
+                                                   "model":  "mock-echo"
+                                               },
+                                    "tools":  [
+                                                  {
+                                                      "name":  "bash",
+                                                      "description":  "Execute a shell command (`bash -c`, or `pwsh -Command` / `cmd /c` on Windows) and return its stdout/stderr. Each call runs in a fresh shell; pass `workdir` instead of using `cd`. Long output is truncated to its tail; the full output is saved to a file whose path is reported when available. Provide `description` before `command` in the arguments. Commands run under the session workspace; a command that cannot open a file it needs is a policy denial: do not retry another way.",
+                                                      "parameters":  {
+                                                                         "type":  "object",
+                                                                         "properties":  {
+                                                                                            "description":  {
+                                                                                                                "type":  "string",
+                                                                                                                "required":  true,
+                                                                                                                "description":  "Clear, concise description of what this command does in active voice, 5-10 words (shown in the UI). Examples: \"ls\" â \"List files in current directory\"; \"git status\" â \"Show working tree status\"."
+                                                                                                            },
+                                                                                            "command":  {
+                                                                                                            "type":  "string",
+                                                                                                            "required":  true,
+                                                                                                            "description":  "The shell command to execute."
+                                                                                                        },
+                                                                                            "timeout_ms":  {
+                                                                                                               "type":  "number",
+                                                                                                               "description":  "Timeout in milliseconds. The executor applies its configured default and cap, and kills the command on expiry."
+                                                                                                           },
+                                                                                            "workdir":  {
+                                                                                                            "type":  "string",
+                                                                                                            "description":  "Working directory for this command. Defaults to the session workspace; a relative path is resolved against it."
+                                                                                                        }
+                                                                                        },
+                                                                         "additionalProperties":  false
+                                                                     }
+                                                  },
+                                                  {
+                                                      "name":  "read",
+                                                      "description":  "Read a UTF-8 text file and return line-numbered content.",
+                                                      "parameters":  {
+                                                                         "type":  "object",
+                                                                         "properties":  {
+                                                                                            "path":  {
+                                                                                                         "type":  "string",
+                                                                                                         "required":  true,
+                                                                                                         "description":  "Path to read, resolved against the session workspace."
+                                                                                                     },
+                                                                                            "offset":  {
+                                                                                                           "type":  "number",
+                                                                                                           "description":  "1-based first line to return. Defaults to 1."
+                                                                                                       },
+                                                                                            "limit":  {
+                                                                                                          "type":  "number",
+                                                                                                          "description":  "Maximum number of lines to return. Defaults to 2000."
+                                                                                                      }
+                                                                                        },
+                                                                         "additionalProperties":  false
+                                                                     }
+                                                  },
+                                                  {
+                                                      "name":  "write",
+                                                      "description":  "Create or fully replace a UTF-8 text file.",
+                                                      "parameters":  {
+                                                                         "type":  "object",
+                                                                         "properties":  {
+                                                                                            "path":  {
+                                                                                                         "type":  "string",
+                                                                                                         "required":  true,
+                                                                                                         "description":  "Path to write, resolved against the session workspace. Provide `path` before `content`."
+                                                                                                     },
+                                                                                            "content":  {
+                                                                                                            "type":  "string",
+                                                                                                            "required":  true,
+                                                                                                            "description":  "Full UTF-8 text content to write."
+                                                                                                        }
+                                                                                        },
+                                                                         "additionalProperties":  false
+                                                                     }
+                                                  },
+                                                  {
+                                                      "name":  "edit",
+                                                      "description":  "Edit an existing UTF-8 text file by replacing literal text.",
+                                                      "parameters":  {
+                                                                         "type":  "object",
+                                                                         "properties":  {
+                                                                                            "path":  {
+                                                                                                         "type":  "string",
+                                                                                                         "required":  true,
+                                                                                                         "description":  "Path to edit, resolved against the session workspace. Provide `path` before `old_string` and `new_string`."
+                                                                                                     },
+                                                                                            "old_string":  {
+                                                                                                               "type":  "string",
+                                                                                                               "required":  true,
+                                                                                                               "description":  "Literal text to replace."
+                                                                                                           },
+                                                                                            "new_string":  {
+                                                                                                               "type":  "string",
+                                                                                                               "required":  true,
+                                                                                                               "description":  "Literal replacement text. Use an empty string to delete the match."
+                                                                                                           },
+                                                                                            "replace_all":  {
+                                                                                                                "type":  "boolean",
+                                                                                                                "description":  "Replace all matches. Defaults to false; when false, old_string must appear exactly once."
+                                                                                                            }
+                                                                                        },
+                                                                         "additionalProperties":  false
+                                                                     }
+                                                  },
+                                                  {
+                                                      "name":  "glob",
+                                                      "description":  "Find files, not directories, whose paths match a glob pattern, including hidden and ignored files. Returns up to 100 paths in modification-time order; a larger result keeps the first paths and reports where the complete list was saved.",
+                                                      "parameters":  {
+                                                                         "type":  "object",
+                                                                         "properties":  {
+                                                                                            "pattern":  {
+                                                                                                            "type":  "string",
+                                                                                                            "required":  true,
+                                                                                                            "description":  "Glob pattern to match file paths against (e.g. \"**/*.ts\", \"src/**/*.test.js\"). A pattern with no \"/\" matches the basename at any depth, so \"*\" and \"*.ts\" both search the whole tree; include a separator to anchor the depth."
+                                                                                                        },
+                                                                                            "path":  {
+                                                                                                         "type":  "string",
+                                                                                                         "description":  "Directory to search in. Defaults to the session workspace; a relative path resolves against it."
+                                                                                                     }
+                                                                                        },
+                                                                         "additionalProperties":  false
+                                                                     }
+                                                  },
+                                                  {
+                                                      "name":  "grep",
+                                                      "description":  "Search file contents with a regular expression. Returns matching lines with line numbers, grouped by file. Returns up to 250 matches; a larger result reports where the complete match list was saved.",
+                                                      "parameters":  {
+                                                                         "type":  "object",
+                                                                         "properties":  {
+                                                                                            "pattern":  {
+                                                                                                            "type":  "string",
+                                                                                                            "required":  true,
+                                                                                                            "description":  "Regular expression to search for."
+                                                                                                        },
+                                                                                            "path":  {
+                                                                                                         "type":  "string",
+                                                                                                         "description":  "File or directory to search. Defaults to the session workspace; a relative path resolves against it."
+                                                                                                     },
+                                                                                            "include":  {
+                                                                                                            "type":  "string",
+                                                                                                            "description":  "One glob filter for which files to search (e.g. \"*.ts\", \"*.{js,jsx}\"). Not a list; negation is not supported."
+                                                                                                        }
+                                                                                        },
+                                                                         "additionalProperties":  false
+                                                                     }
+                                                  },
+                                                  {
+                                                      "name":  "todo_write",
+                                                      "description":  "Record and update a task list to plan multi-step work and show progress; skip it for trivial single-step tasks. Add one todo per concrete step before you start. While work remains, keep exactly one todo `in_progress`. Mark each todo `completed` as soon as it is done.",
+                                                      "parameters":  {
+                                                                         "type":  "object",
+                                                                         "properties":  {
+                                                                                            "todos":  {
+                                                                                                          "type":  "array",
+                                                                                                          "required":  true,
+                                                                                                          "description":  "The COMPLETE task list, replacing any previous list.",
+                                                                                                          "items":  {
+                                                                                                                        "type":  "object",
+                                                                                                                        "additionalProperties":  false,
+                                                                                                                        "properties":  {
+                                                                                                                                           "content":  {
+                                                                                                                                                           "type":  "string",
+                                                                                                                                                           "required":  true,
+                                                                                                                                                           "description":  "What the task is â a short imperative line."
+                                                                                                                                                       },
+                                                                                                                                           "status":  {
+                                                                                                                                                          "type":  "string",
+                                                                                                                                                          "required":  true,
+                                                                                                                                                          "enum":  [
+                                                                                                                                                                       "pending",
+                                                                                                                                                                       "in_progress",
+                                                                                                                                                                       "completed"
+                                                                                                                                                                   ],
+                                                                                                                                                          "description":  "pending (not started) | in_progress (now) | completed (done)."
+                                                                                                                                                      }
+                                                                                                                                       }
+                                                                                                                    }
+                                                                                                      }
+                                                                                        },
+                                                                         "additionalProperties":  false
+                                                                     }
+                                                  },
+                                                  {
+                                                      "name":  "web_search",
+                                                      "description":  "Search the web for current information. Returns an optional summary answer and a list of source URLs.",
+                                                      "parameters":  {
+                                                                         "type":  "object",
+                                                                         "properties":  {
+                                                                                            "queries":  {
+                                                                                                            "type":  "array",
+                                                                                                            "required":  true,
+                                                                                                            "items":  {
+                                                                                                                          "type":  "string"
+                                                                                                                      },
+                                                                                                            "description":  "1â10 search queries; their results are merged."
+                                                                                                        }
+                                                                                        },
+                                                                         "additionalProperties":  false
+                                                                     }
+                                                  },
+                                                  {
+                                                      "name":  "web_fetch",
+                                                      "description":  "Fetch one URL and return its readable text content.",
+                                                      "parameters":  {
+                                                                         "type":  "object",
+                                                                         "properties":  {
+                                                                                            "url":  {
+                                                                                                        "type":  "string",
+                                                                                                        "required":  true,
+                                                                                                        "description":  "HTTP(S) URL to fetch."
+                                                                                                    }
+                                                                                        },
+                                                                         "additionalProperties":  false
+                                                                     }
+                                                  }
+                                              ]
+                                },
+                     "reason":  "initial"
+                 }
+    },
+    {
+        "seq":  5,
+        "time":  1796701315293,
+        "type":  "request/context",
+        "data":  {
+                     "provider":  "mock",
+                     "model":  "mock-echo"
+                 }
+    },
+    {
+        "seq":  6,
+        "time":  1796701315293,
+        "surfaceOp":  "append",
+        "type":  "assistant/message",
+        "data":  {
+                     "turn":  1,
+                     "step":  1,
+                     "message":  {
+                                     "id":  "4e4a2a8d-ca6f-4f71-91bd-01e4f97efd36",
+                                     "content":  [
+                                                     {
+                                                         "type":  "text",
+                                                         "text":  "Mock assistant reply. No DEEPSEEK_API_KEY is configured, so this response is produced offline."
+                                                     },
+                                                     {
+                                                         "type":  "tool-call",
+                                                         "id":  "call-mock-1",
+                                                         "name":  "bash",
+                                                         "arguments":  "{\"command\":\"echo mock\",\"description\":\"Run a mock command\"}"
+                                                     }
+                                                 ],
+                                     "source":  {
+                                                    "kind":  "model",
+                                                    "provider":  "mock",
+                                                    "model":  "mock-echo"
+                                                },
+                                     "role":  "assistant"
+                                 },
+                     "stream":  [
+                                    {
+                                        "type":  "chunk",
+                                        "time":  0,
+                                        "chunk":  {
+                                                      "type":  "block-start",
+                                                      "index":  0,
+                                                      "blockType":  "text"
+                                                  }
+                                    },
+                                    {
+                                        "type":  "text-chunks",
+                                        "time0":  0,
+                                        "index":  0,
+                                        "dt":  [
+                                                   0,
+                                                   0
+                                               ],
+                                        "texts":  [
+                                                      "Mock assistant reply. ",
+                                                      "No DEEPSEEK_API_KEY is configured, ",
+                                                      "so this response is produced offline."
+                                                  ]
+                                    },
+                                    {
+                                        "type":  "chunk",
+                                        "time":  0,
+                                        "chunk":  {
+                                                      "type":  "block-end",
+                                                      "index":  0,
+                                                      "block":  {
+                                                                    "type":  "text",
+                                                                    "text":  "Mock assistant reply. No DEEPSEEK_API_KEY is configured, so this response is produced offline."
+                                                                }
+                                                  }
+                                    },
+                                    {
+                                        "type":  "chunk",
+                                        "time":  0,
+                                        "chunk":  {
+                                                      "type":  "block-start",
+                                                      "index":  1,
+                                                      "blockType":  "tool-call"
+                                                  }
+                                    },
+                                    {
+                                        "type":  "tool-call-chunks",
+                                        "time0":  0,
+                                        "index":  1,
+                                        "id":  "call-mock-1",
+                                        "dt":  [
+                                                   0
+                                               ],
+                                        "args":  [
+                                                     "",
+                                                     "{\"command\":\"echo mock\",\"description\":\"Run a mock command\"}"
+                                                 ],
+                                        "name":  "bash"
+                                    },
+                                    {
+                                        "type":  "chunk",
+                                        "time":  0,
+                                        "chunk":  {
+                                                      "type":  "block-end",
+                                                      "index":  1,
+                                                      "block":  {
+                                                                    "type":  "tool-call",
+                                                                    "id":  "call-mock-1",
+                                                                    "name":  "bash",
+                                                                    "arguments":  "{\"command\":\"echo mock\",\"description\":\"Run a mock command\"}"
+                                                                }
+                                                  }
+                                    },
+                                    {
+                                        "type":  "chunk",
+                                        "time":  0,
+                                        "chunk":  {
+                                                      "type":  "usage",
+                                                      "usage":  {
+                                                                    "inputTokens":  2,
+                                                                    "outputTokens":  3
+                                                                }
+                                                  }
+                                    },
+                                    {
+                                        "type":  "chunk",
+                                        "time":  0,
+                                        "chunk":  {
+                                                      "type":  "finish",
+                                                      "reason":  {
+                                                                     "kind":  "tool-calls"
+                                                                 }
+                                                  }
+                                    }
+                                ],
+                     "usage":  {
+                                   "inputTokens":  2,
+                                   "outputTokens":  3
+                               }
+                 }
+    },
+    {
+        "seq":  7,
+        "time":  1796701315293,
+        "type":  "tool/call",
+        "data":  {
+                     "turn":  1,
+                     "step":  1,
+                     "callId":  "call-mock-1",
+                     "name":  "bash",
+                     "arguments":  "{\"command\":\"echo mock\",\"description\":\"Run a mock command\"}"
+                 }
+    },
+    {
+        "seq":  8,
+        "time":  1796701315622,
+        "surfaceOp":  "append",
+        "sourceEventSeqs":  [
+                                7
+                            ],
+        "type":  "tool/result",
+        "data":  {
+                     "turn":  1,
+                     "step":  1,
+                     "message":  {
+                                     "id":  "a2c3c223-08da-446a-ab4d-3229d98b832c",
+                                     "content":  [
+                                                     {
+                                                         "type":  "text",
+                                                         "text":  "mock\r\n"
+                                                     }
+                                                 ],
+                                     "source":  {
+                                                    "kind":  "tool",
+                                                    "callId":  "call-mock-1"
+                                                },
+                                     "role":  "tool",
+                                     "toolCallId":  "call-mock-1",
+                                     "isError":  false
+                                 },
+                     "meta":  {
+                                  "card":  "terminal",
+                                  "output":  "mock\r\n",
+                                  "exitCode":  0,
+                                  "cwd":  "D:\\notebook\\AIGC\\dsh-fastapi-vue3\\backend"
+                              }
+                 }
+    },
+    {
+        "seq":  9,
+        "time":  1796701315622,
+        "type":  "step/end",
+        "data":  {
+                     "turn":  1,
+                     "step":  1
+                 }
+    },
+    {
+        "seq":  10,
+        "time":  1796701315622,
+        "type":  "step/start",
+        "data":  {
+                     "turn":  1,
+                     "step":  2
+                 }
+    },
+    {
+        "seq":  11,
+        "time":  1796701315622,
+        "surfaceOp":  "append",
+        "type":  "assistant/message",
+        "data":  {
+                     "turn":  1,
+                     "step":  2,
+                     "message":  {
+                                     "id":  "a48eff77-0cf6-4daf-9a26-71f24d2940ce",
+                                     "content":  [
+                                                     {
+                                                         "type":  "text",
+                                                         "text":  "Mock tool result received. The offline script has nothing else to do."
+                                                     }
+                                                 ],
+                                     "source":  {
+                                                    "kind":  "model",
+                                                    "provider":  "mock",
+                                                    "model":  "mock-echo"
+                                                },
+                                     "role":  "assistant"
+                                 },
+                     "stream":  [
+                                    {
+                                        "type":  "chunk",
+                                        "time":  0,
+                                        "chunk":  {
+                                                      "type":  "block-start",
+                                                      "index":  0,
+                                                      "blockType":  "text"
+                                                  }
+                                    },
+                                    {
+                                        "type":  "text-chunks",
+                                        "time0":  0,
+                                        "index":  0,
+                                        "dt":  [
+                                                   0
+                                               ],
+                                        "texts":  [
+                                                      "Mock tool result received. ",
+                                                      "The offline script has nothing else to do."
+                                                  ]
+                                    },
+                                    {
+                                        "type":  "chunk",
+                                        "time":  0,
+                                        "chunk":  {
+                                                      "type":  "block-end",
+                                                      "index":  0,
+                                                      "block":  {
+                                                                    "type":  "text",
+                                                                    "text":  "Mock tool result received. The offline script has nothing else to do."
+                                                                }
+                                                  }
+                                    },
+                                    {
+                                        "type":  "chunk",
+                                        "time":  0,
+                                        "chunk":  {
+                                                      "type":  "usage",
+                                                      "usage":  {
+                                                                    "inputTokens":  4,
+                                                                    "outputTokens":  2
+                                                                }
+                                                  }
+                                    },
+                                    {
+                                        "type":  "chunk",
+                                        "time":  0,
+                                        "chunk":  {
+                                                      "type":  "finish",
+                                                      "reason":  {
+                                                                     "kind":  "stop"
+                                                                 }
+                                                  }
+                                    }
+                                ],
+                     "usage":  {
+                                   "inputTokens":  4,
+                                   "outputTokens":  2
+                               }
+                 }
+    },
+    {
+        "seq":  12,
+        "time":  1796701315622,
+        "type":  "step/end",
+        "data":  {
+                     "turn":  1,
+                     "step":  2
+                 }
+    },
+    {
+        "seq":  13,
+        "time":  1796701315622,
+        "type":  "turn/end",
+        "data":  {
+                     "turn":  1,
+                     "reason":  {
+                                    "kind":  "completed"
+                                }
+                 }
+    }
+]
+

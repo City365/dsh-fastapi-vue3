@@ -1,0 +1,39 @@
+{
+  "_note": "GET /api/sessions/{id}/usage — contract-shaped fixture for docs/05 §4. `costUsd` is null on the first turn to exercise the `—` path.",
+  "totals": {
+    "inputTokens": 6920,
+    "cacheReadTokens": 24800,
+    "cacheWriteTokens": 310,
+    "outputTokens": 814,
+    "totalTokens": 32844,
+    "costUsd": 0.0231
+  },
+  "turns": [
+    {
+      "turn": 1,
+      "requests": 2,
+      "inputTokens": 5120,
+      "cacheReadTokens": 23900,
+      "cacheWriteTokens": 310,
+      "outputTokens": 594,
+      "totalTokens": 29924,
+      "costUsd": 0.0208
+    },
+    {
+      "turn": 2,
+      "requests": 1,
+      "inputTokens": 1800,
+      "cacheReadTokens": 900,
+      "cacheWriteTokens": 0,
+      "outputTokens": 220,
+      "totalTokens": 2920,
+      "costUsd": null
+    }
+  ],
+  "compaction": {
+    "count": 1,
+    "shadowedTokens": 14700,
+    "summaryTokens": 90,
+    "savedTokens": 14610
+  }
+}

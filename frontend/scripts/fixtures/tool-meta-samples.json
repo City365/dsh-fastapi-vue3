@@ -1,0 +1,45 @@
+{
+  "_note": "Real frames supplied by py-server: produced by the real JsonlSessionStore + session.append + pipeline.execute -> presentation_meta -> ToolResultData path, and read back through parse_event. `seq`/`time`/`id`/message text are from their sample run; the field structure is exactly the wire.",
+  "toolCall": {
+    "seq": 2,
+    "time": 1796701472238,
+    "type": "tool/call",
+    "data": {
+      "turn": 1,
+      "step": 1,
+      "callId": "call-todo-1",
+      "name": "todo_write",
+      "arguments": "{\"todos\": [{\"content\": \"写 FastAPI 传输层\", \"status\": \"completed\"}, {\"content\": \"对齐工具卡 meta\", \"status\": \"in_progress\"}, {\"content\": \"补前端 fixture\", \"status\": \"pending\"}]}"
+    }
+  },
+  "toolResult": {
+    "seq": 3,
+    "time": 1796701472238,
+    "type": "tool/result",
+    "surfaceOp": "append",
+    "sourceEventSeqs": [2],
+    "data": {
+      "turn": 1,
+      "step": 1,
+      "message": {
+        "id": "a7743718-b10c-419e-bc79-c7feec0ff074",
+        "content": [{ "type": "text", "text": "Updated todo list: 1 pending, 1 in progress, 1 completed." }],
+        "source": { "kind": "tool", "callId": "call-todo-1" },
+        "role": "tool",
+        "toolCallId": "call-todo-1",
+        "isError": false
+      },
+      "meta": {
+        "card": "generic",
+        "title": "Update todo list",
+        "kind": "other",
+        "todos": [
+          { "content": "写 FastAPI 传输层", "status": "completed" },
+          { "content": "对齐工具卡 meta", "status": "in_progress" },
+          { "content": "补前端 fixture", "status": "pending" }
+        ],
+        "counts": { "pending": 1, "inProgress": 1, "completed": 1 }
+      }
+    }
+  }
+}

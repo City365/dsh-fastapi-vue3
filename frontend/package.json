@@ -1,0 +1,36 @@
+{
+  "name": "dsh-web-vue3",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Vue 3 1:1 port of the DeepSeek Harness React 19 web client",
+  "scripts": {
+    "dev": "vite",
+    "build": "vue-tsc --noEmit && vite build",
+    "build:only": "vite build",
+    "typecheck": "vue-tsc --noEmit",
+    "smoke": "node scripts/smoke.mjs",
+    "layout": "node scripts/check-layout.mjs",
+    "shot": "node scripts/shot.mjs http://127.0.0.1:8770 shots",
+    "shot-dark": "node scripts/shot-dark.mjs",
+    "shot-compaction": "node scripts/shot-compaction.mjs",
+    "preview": "vite preview --port 5273"
+  },
+  "dependencies": {
+    "dompurify": "^3.2.7",
+    "highlight.js": "^11.11.1",
+    "marked": "^15.0.12",
+    "pinia": "^3.0.3",
+    "playwright": "^1.56.0",
+    "vue": "^3.5.17",
+    "vue-router": "^4.5.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.30",
+    "@vitejs/plugin-vue": "^6.0.0",
+    "jsdom": "^29.1.1",
+    "typescript": "^5.8.3",
+    "vite": "^7.0.0",
+    "vue-tsc": "^3.0.1"
+  }
+}

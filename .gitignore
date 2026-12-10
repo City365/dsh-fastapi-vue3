@@ -1,0 +1,25 @@
+﻿# runtime artifacts & local secrets/state
+.runtime/
+.dsh-home/
+.env
+.env.*
+!.env.example
+*.log
+*.err
+
+# python
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.ruff_cache/
+.venv/
+*.egg-info/
+
+# node / frontend
+node_modules/
+frontend/dist/
+
+# os
+.DS_Store
+Thumbs.db

@@ -1,0 +1,17 @@
+{
+  "_note": "GET /api/sessions/{id}/context — contract-shaped fixture for docs/05 §4. Values are a plausible sample; fields absent here (e.g. retainTokens) must keep rendering as absent.",
+  "logRevision": 12,
+  "pressureTokens": 132000,
+  "contextWindow": 262144,
+  "thresholdTokens": 209715,
+  "retainTokens": 41943,
+  "surfaceTokens": 52000,
+  "totalTokens": 132000,
+  "baseline": { "kind": "usage", "tokens": 80000 },
+  "nodes": [
+    { "seq": 0, "tokens": 1800, "heuristicTokens": 1800 },
+    { "seq": 6, "tokens": 900, "heuristicTokens": 900 },
+    { "seq": 10, "tokens": 2100, "heuristicTokens": 2100 }
+  ],
+  "breakdown": { "system": 1800, "tools": 4200, "messages": 124000, "toolResults": 2000 }
+}

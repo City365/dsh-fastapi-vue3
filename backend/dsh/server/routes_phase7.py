@@ -1,0 +1,512 @@
+"""REST routes for Phase 7 capabilities: jobs, subagents, team, goals, schedules, skills, presets, MCP, search."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, Query, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+
+from dsh.contracts import HarnessError
+from dsh.goal import GoalStore
+from dsh.jobs import JobManager
+from dsh.mcp import McpManager
+from dsh.preset import PresetRegistry
+from dsh.schedule import ScheduleManager
+from dsh.session_query import SessionSearchIndex
+from dsh.skill import SkillLoader
+from dsh.subagent import SubagentManager
+from dsh.team import TeamBoard
+
+from .state import SESSIONS_DIRNAME, default_home
+
+__all__ = ["router"]
+
+router = APIRouter(prefix="/api", tags=["phase7"])
+
+_STATUS_BY_CODE: dict[str, int] = {
+    "JOB_NOT_FOUND": 404,
+    "SUBAGENT_NOT_FOUND": 404,
+    "TASK_NOT_FOUND": 404,
+    "SCHEDULE_NOT_FOUND": 404,
+    "SKILL_NOT_FOUND": 404,
+    "PRESET_NOT_FOUND": 404,
+    "MCP_SERVER_NOT_FOUND": 404,
+    "SESSION_NOT_FOUND": 404,
+    "DELEGATION_DEPTH_EXCEEDED": 409,
+    "INVALID_REQUEST": 400,
+    "INVALID_CRON": 400,
+}
+
+
+def _err(error: HarnessError) -> JSONResponse:
+    return JSONResponse(
+        status_code=_STATUS_BY_CODE.get(error.code, 500),
+        content={"error": {"code": error.code, "message": error.message}},
+    )
+
+
+def _home_of(request: Request) -> Path:
+    dsh_state = getattr(request.app.state, "dsh", None)
+    if dsh_state is not None and getattr(dsh_state, "home", None) is not None:
+        return Path(dsh_state.home)
+    return default_home()
+
+
+def _resolve(request: Request, attr: str, factory: Any) -> Any:
+    dsh_state = getattr(request.app.state, "dsh", None)
+    target = dsh_state if dsh_state is not None else request.app.state
+    existing = getattr(target, attr, None)
+    if existing is not None:
+        return existing
+    created = factory()
+    setattr(target, attr, created)
+    return created
+
+
+def _jobs(request: Request) -> JobManager:
+    return _resolve(request, "jobs", lambda: JobManager())
+
+
+def _subagents(request: Request) -> SubagentManager:
+    return _resolve(request, "subagents", lambda: SubagentManager())
+
+
+def _team(request: Request) -> TeamBoard:
+    return _resolve(request, "team", lambda: TeamBoard(_home_of(request)))
+
+
+def _goals(request: Request) -> GoalStore:
+    return _resolve(request, "goals", lambda: GoalStore(_home_of(request)))
+
+
+def _schedules(request: Request) -> ScheduleManager:
+    return _resolve(request, "schedules", lambda: ScheduleManager(_home_of(request)))
+
+
+def _skills(request: Request) -> SkillLoader:
+    return _resolve(request, "skills", lambda: SkillLoader(_home_of(request)))
+
+
+def _presets(request: Request) -> PresetRegistry:
+    return _resolve(request, "presets", lambda: PresetRegistry())
+
+
+def _mcp(request: Request) -> McpManager:
+    return _resolve(request, "mcp", lambda: McpManager(_home_of(request)))
+
+
+def _search(request: Request) -> SessionSearchIndex:
+    return _resolve(request, "search_index", lambda: SessionSearchIndex(_home_of(request)))
+
+
+def _dump(item: Any) -> Any:
+    if hasattr(item, "to_dict"):
+        return item.to_dict()
+    if hasattr(item, "model_dump"):
+        return item.model_dump(mode="json", exclude_none=True)
+    return item
+
+
+# ---------------------------------------------------------------------------
+# Request schemas
+# ---------------------------------------------------------------------------
+
+
+class StartJobBody(BaseModel):
+    command: str
+    cwd: str | None = None
+
+
+class SetTeamModeBody(BaseModel):
+    enabled: bool
+
+
+class CreateTeamTaskBody(BaseModel):
+    title: str
+    description: str = ""
+    owner: str | None = None
+    dependencies: list[str] = Field(default_factory=list)
+    status: str = "pending"
+
+
+class UpdateTeamTaskBody(BaseModel):
+    title: str | None = None
+    description: str | None = None
+    status: str | None = None
+    owner: str | None = None
+    dependencies: list[str] | None = None
+    result: str | None = None
+
+
+class SetGoalBody(BaseModel):
+    objective: str
+    criteria: list[dict[str, Any]] = Field(default_factory=list)
+    status: str = "active"
+
+
+class CreateScheduleBody(BaseModel):
+    prompt: str
+    title: str | None = None
+    sessionId: str | None = None
+    cwd: str | None = None
+    agentPreset: str | None = None
+    targetKind: str | None = None
+    delaySeconds: float | None = None
+    cronExpression: str | None = None
+
+
+class UpdateScheduleBody(BaseModel):
+    title: str | None = None
+    prompt: str | None = None
+    cwd: str | None = None
+    delaySeconds: float | None = None
+    cronExpression: str | None = None
+    status: str | None = None
+
+
+# ---------------------------------------------------------------------------
+# Background jobs
+# ---------------------------------------------------------------------------
+
+
+@router.get("/sessions/{session_id}/jobs")
+async def list_jobs(session_id: str, request: Request) -> dict[str, Any]:
+    return {"jobs": [_dump(j) for j in _jobs(request).list(session_id)]}
+
+
+@router.post("/sessions/{session_id}/jobs")
+async def start_job(session_id: str, body: StartJobBody, request: Request) -> Any:
+    try:
+        record = await _jobs(request).start(session_id, body.command, cwd=body.cwd)
+    except HarnessError as error:
+        return _err(error)
+    return {"job": _dump(record)}
+
+
+@router.get("/sessions/{session_id}/jobs/{job_id}/output")
+async def read_job_output(
+    session_id: str,
+    job_id: str,
+    request: Request,
+    offset: int = Query(0, ge=0),
+    limit: int = Query(200, ge=1, le=2000),
+) -> Any:
+    try:
+        return _jobs(request).output(session_id, job_id, offset=offset, limit=limit)
+    except HarnessError as error:
+        return _err(error)
+
+
+@router.post("/sessions/{session_id}/jobs/{job_id}/stop")
+async def stop_job(session_id: str, job_id: str, request: Request) -> Any:
+    try:
+        record = await _jobs(request).stop(session_id, job_id)
+    except HarnessError as error:
+        return _err(error)
+    return {"job": _dump(record)}
+
+
+# ---------------------------------------------------------------------------
+# Subagents
+# ---------------------------------------------------------------------------
+
+
+@router.get("/sessions/{session_id}/subagents")
+async def list_subagents(session_id: str, request: Request) -> dict[str, Any]:
+    dsh_state = getattr(request.app.state, "dsh", None)
+    if dsh_state is not None and hasattr(dsh_state, "list_subagents"):
+        return {"subagents": dsh_state.list_subagents(session_id)}
+    return {"subagents": [_dump(a) for a in _subagents(request).list(session_id)]}
+
+
+@router.post("/sessions/{session_id}/subagents/{agent_id}/stop")
+async def stop_subagent(session_id: str, agent_id: str, request: Request) -> Any:
+    try:
+        record = await _subagents(request).stop_agent(session_id, agent_id)
+    except HarnessError as error:
+        return _err(error)
+    return {"subagent": _dump(record)}
+
+
+# ---------------------------------------------------------------------------
+# Team board & Agent Team Collaboration Mode
+# ---------------------------------------------------------------------------
+
+
+@router.get("/sessions/{session_id}/team/mode")
+async def get_team_mode(session_id: str, request: Request) -> dict[str, Any]:
+    """Return whether Agent Team Collaboration Mode is enabled for ``session_id``."""
+    return _team(request).get_mode_state(session_id)
+
+
+@router.put("/sessions/{session_id}/team/mode")
+async def set_team_mode(session_id: str, body: SetTeamModeBody, request: Request) -> dict[str, Any]:
+    """Enable or disable Agent Team Collaboration Mode on ``session_id``'s root session."""
+    return _team(request).set_mode_enabled(session_id, body.enabled)
+
+
+@router.get("/sessions/{session_id}/team/tasks")
+async def list_team_tasks(session_id: str, request: Request) -> dict[str, Any]:
+    board = _team(request)
+    return {
+        "tasks": [_dump(t) for t in board.list_tasks(session_id)],
+        "messages": [_dump(m) for m in board.list_messages(session_id)],
+    }
+
+
+@router.post("/sessions/{session_id}/team/tasks")
+async def create_team_task(session_id: str, body: CreateTeamTaskBody, request: Request) -> Any:
+    try:
+        task = _team(request).create_task(
+            session_id,
+            body.title,
+            description=body.description,
+            owner=body.owner,
+            dependencies=body.dependencies,
+            status=body.status,
+        )
+    except HarnessError as error:
+        return _err(error)
+    return {"task": _dump(task)}
+
+
+@router.patch("/sessions/{session_id}/team/tasks/{task_id}")
+async def update_team_task(
+    session_id: str, task_id: str, body: UpdateTeamTaskBody, request: Request
+) -> Any:
+    try:
+        task = _team(request).update_task(
+            session_id,
+            task_id,
+            title=body.title,
+            description=body.description,
+            status=body.status,
+            owner=body.owner,
+            dependencies=body.dependencies,
+            result=body.result,
+        )
+    except HarnessError as error:
+        return _err(error)
+    return {"task": _dump(task)}
+
+
+# ---------------------------------------------------------------------------
+# Goals
+# ---------------------------------------------------------------------------
+
+
+@router.get("/sessions/{session_id}/goal")
+async def get_goal(session_id: str, request: Request) -> dict[str, Any]:
+    goal = _goals(request).get(session_id)
+    return {"goal": _dump(goal) if goal is not None else None}
+
+
+@router.put("/sessions/{session_id}/goal")
+async def set_goal(session_id: str, body: SetGoalBody, request: Request) -> Any:
+    try:
+        goal = _goals(request).set(
+            session_id,
+            body.objective,
+            criteria=body.criteria,
+            status=body.status,
+        )
+    except HarnessError as error:
+        return _err(error)
+    return {"goal": _dump(goal)}
+
+
+# ---------------------------------------------------------------------------
+# Schedules
+# ---------------------------------------------------------------------------
+
+
+@router.get("/schedules")
+async def list_all_schedules(
+    request: Request,
+    sessionId: str | None = Query(None),
+    status: str | None = Query(None),
+) -> dict[str, Any]:
+    records = _schedules(request).list(sessionId)
+    if status and status != "all":
+        normalized = "completed" if status == "ended" else status
+        records = [r for r in records if r.status == normalized]
+    return {"schedules": [_dump(s) for s in records]}
+
+
+@router.post("/schedules")
+async def create_global_schedule(body: CreateScheduleBody, request: Request) -> Any:
+    try:
+        record = _schedules(request).create(
+            body.sessionId or "",
+            body.prompt,
+            title=body.title,
+            cwd=body.cwd,
+            agent_preset=body.agentPreset,
+            target_kind="new" if body.targetKind == "new" else ("session" if body.targetKind == "session" else None),
+            delay_seconds=body.delaySeconds,
+            cron_expression=body.cronExpression,
+        )
+    except (HarnessError, ValueError) as error:
+        if isinstance(error, HarnessError):
+            return _err(error)
+        return _err(HarnessError(str(error), "INVALID_REQUEST"))
+    return {"schedule": _dump(record)}
+
+
+@router.patch("/schedules/{schedule_id}")
+async def update_global_schedule(schedule_id: str, body: UpdateScheduleBody, request: Request) -> Any:
+    try:
+        record = _schedules(request).update(
+            schedule_id,
+            title=body.title,
+            prompt=body.prompt,
+            cwd=body.cwd,
+            delay_seconds=body.delaySeconds,
+            cron_expression=body.cronExpression,
+            status=body.status,
+        )
+    except (HarnessError, ValueError) as error:
+        if isinstance(error, HarnessError):
+            return _err(error)
+        return _err(HarnessError(str(error), "INVALID_REQUEST"))
+    return {"schedule": _dump(record)}
+
+
+@router.delete("/schedules/{schedule_id}")
+async def delete_global_schedule(schedule_id: str, request: Request) -> Any:
+    try:
+        removed = _schedules(request).delete(schedule_id)
+    except HarnessError as error:
+        return _err(error)
+    return {"ok": True, "removed": removed}
+
+
+@router.post("/schedules/clear-ended")
+async def clear_ended_schedules(request: Request) -> dict[str, Any]:
+    removed = _schedules(request).clear_completed()
+    return {"ok": True, "removed": removed}
+
+
+@router.get("/sessions/{session_id}/schedules")
+async def list_schedules(session_id: str, request: Request) -> dict[str, Any]:
+    return {"schedules": [_dump(s) for s in _schedules(request).list(session_id)]}
+
+
+@router.post("/sessions/{session_id}/schedules")
+async def create_schedule(session_id: str, body: CreateScheduleBody, request: Request) -> Any:
+    try:
+        record = _schedules(request).create(
+            session_id,
+            body.prompt,
+            title=body.title,
+            cwd=body.cwd,
+            delay_seconds=body.delaySeconds,
+            cron_expression=body.cronExpression,
+        )
+    except (HarnessError, ValueError) as error:
+        if isinstance(error, HarnessError):
+            return _err(error)
+        return _err(HarnessError(str(error), "INVALID_REQUEST"))
+    return {"schedule": _dump(record)}
+
+
+@router.delete("/sessions/{session_id}/schedules/{schedule_id}")
+async def delete_schedule(session_id: str, schedule_id: str, request: Request) -> Any:
+    del session_id
+    try:
+        removed = _schedules(request).delete(schedule_id)
+    except HarnessError as error:
+        return _err(error)
+    return {"ok": True, "removed": removed}
+
+
+# ---------------------------------------------------------------------------
+# Skills & Presets
+# ---------------------------------------------------------------------------
+
+
+@router.get("/skills")
+async def list_skills(request: Request, cwd: str | None = Query(None)) -> dict[str, Any]:
+    skills = _skills(request).list_skills(cwd=cwd)
+    return {"skills": [_dump(s) for s in skills]}
+
+
+@router.get("/skills/{name}")
+async def read_skill(name: str, request: Request, cwd: str | None = Query(None)) -> Any:
+    try:
+        doc = _skills(request).load_skill(name, cwd=cwd)
+    except HarnessError as error:
+        return _err(error)
+    return {"skill": _dump(doc)}
+
+
+@router.get("/presets")
+async def list_presets(request: Request) -> dict[str, Any]:
+    return {"presets": [_dump(p) for p in _presets(request).list()]}
+
+
+# ---------------------------------------------------------------------------
+# MCP connectors
+# ---------------------------------------------------------------------------
+
+
+@router.get("/mcp/servers")
+async def list_mcp_servers(request: Request) -> dict[str, Any]:
+    return {"servers": [_dump(s) for s in _mcp(request).list_servers()]}
+
+
+@router.post("/mcp/servers")
+async def upsert_mcp_server(body: dict[str, Any], request: Request) -> Any:
+    try:
+        mgr = _mcp(request)
+        cfg = mgr.upsert_server(body)
+        dsh_state = getattr(request.app.state, "dsh", None)
+        if dsh_state is not None and getattr(dsh_state, "registry", None) is not None:
+            mgr.sync_tools_into(dsh_state.registry, server_id=cfg.id)
+    except HarnessError as error:
+        return _err(error)
+    return {"server": cfg.to_dict()}
+
+
+@router.delete("/mcp/servers/{server_id}")
+async def delete_mcp_server(server_id: str, request: Request) -> dict[str, Any]:
+    mgr = _mcp(request)
+    mgr.unregister_server_tools(server_id)
+    removed = mgr.delete_server(server_id)
+    return {"ok": True, "removed": removed}
+
+
+@router.post("/mcp/servers/{server_id}/test")
+async def test_mcp_server(server_id: str, request: Request) -> Any:
+    try:
+        mgr = _mcp(request)
+        result = await mgr.test_connection(server_id)
+        dsh_state = getattr(request.app.state, "dsh", None)
+        if dsh_state is not None and getattr(dsh_state, "registry", None) is not None:
+            mgr.sync_tools_into(dsh_state.registry, server_id=server_id)
+        return result
+    except HarnessError as error:
+        return _err(error)
+
+
+# ---------------------------------------------------------------------------
+# SQLite FTS5 session search
+# ---------------------------------------------------------------------------
+
+
+@router.get("/sessions/search")
+async def search_sessions(
+    request: Request,
+    q: str = Query("", description="Full-text search query"),
+    limit: int = Query(20, ge=1, le=100),
+    reindex: bool = Query(False),
+    cwd: str | None = Query(None, description="Optional workspace cwd filter"),
+) -> dict[str, Any]:
+    index = _search(request)
+    if reindex:
+        index.reindex_all(_home_of(request) / SESSIONS_DIRNAME)
+    hits = index.search(q, limit=limit, cwd=cwd)
+    return {"hits": [h.to_dict() for h in hits], "query": q}
