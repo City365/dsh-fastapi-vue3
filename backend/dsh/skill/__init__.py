@@ -1,0 +1,41 @@
+"""SKILL.md discovery and loading package (1:1 port of ``packages/skill``)."""
+
+from .loader import (
+    DEFAULT_CATALOG_DESCRIPTION_MAX_LENGTH,
+    LoadSkillTool,
+    SkillDocument,
+    SkillLoader,
+    SkillMetadata,
+    SkillSource,
+    SkillTool,
+    build_skill_pre_step_messages,
+    catalog_description,
+    digest_catalog_entries,
+    extract_invoked_skill_names,
+    is_model_invocable,
+    is_user_invocable,
+    parse_skill_markdown,
+    render_catalog_message,
+    render_catalog_update,
+    render_skill_content,
+)
+
+__all__ = [
+    "DEFAULT_CATALOG_DESCRIPTION_MAX_LENGTH",
+    "LoadSkillTool",
+    "SkillDocument",
+    "SkillLoader",
+    "SkillMetadata",
+    "SkillSource",
+    "SkillTool",
+    "build_skill_pre_step_messages",
+    "catalog_description",
+    "digest_catalog_entries",
+    "extract_invoked_skill_names",
+    "is_model_invocable",
+    "is_user_invocable",
+    "parse_skill_markdown",
+    "render_catalog_message",
+    "render_catalog_update",
+    "render_skill_content",
+]

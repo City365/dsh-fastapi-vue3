@@ -1,0 +1,226 @@
+/*
+ * Design tokens.
+ *
+ * Palette values come from the React client's `ui-theme` static ramps
+ * (neutral-bluish / deepseek / red / green); semantic aliases below mirror the
+ * `--dsw-alias-*` layer so a Vue component names a role, never a color.
+ * `html[data-theme]` picks the ramp; both themes define the same alias names.
+ */
+
+:root {
+  /* Static ramps (dark uses the same values as the React client). */
+  --static-neutral-bluish-00: rgb(255, 255, 255);
+  --static-neutral-bluish-50: rgb(249, 250, 251);
+  --static-neutral-bluish-60: rgb(249, 250, 251);
+  --static-neutral-bluish-75: rgb(241, 243, 245);
+  --static-neutral-bluish-100: rgb(235, 238, 242);
+  --static-neutral-bluish-150: rgb(233, 236, 242);
+  --static-neutral-bluish-200: rgb(225, 229, 238);
+  --static-neutral-bluish-300: rgb(207, 211, 214);
+  --static-neutral-bluish-400: rgb(173, 178, 184);
+  --static-neutral-bluish-500: rgb(151, 157, 166);
+  --static-neutral-bluish-600: rgb(129, 133, 140);
+  --static-neutral-bluish-700: rgb(97, 102, 107);
+  --static-neutral-bluish-750: rgb(67, 69, 74);
+  --static-neutral-bluish-800: rgb(53, 54, 56);
+  --static-neutral-bluish-850: rgb(44, 44, 46);
+  --static-neutral-bluish-875: rgb(35, 35, 36);
+  --static-neutral-bluish-900: rgb(27, 27, 28);
+  --static-neutral-bluish-950: rgb(21, 21, 23);
+  --static-neutral-bluish-1000: rgb(15, 17, 21);
+  --static-deepseek-400: rgb(122, 170, 255);
+  --static-deepseek-450: rgb(86, 134, 254);
+  --static-deepseek-500: rgb(65, 118, 230);
+  --static-deepseek-600: rgb(72, 104, 178);
+  --static-deepseek-800: rgb(52, 65, 91);
+  --static-green-400: rgb(78, 209, 126);
+  --static-green-500: rgb(34, 197, 94);
+  --static-red-400: rgb(242, 90, 90);
+  --static-red-500: rgb(239, 68, 68);
+  --static-amber-400: rgb(247, 173, 49);
+  --static-violet-400: rgb(167, 139, 250);
+
+  /* Type: 1:1 DSH design-system font stacks (code stack omits bare `monospace`
+     to prevent Windows CJK SimSun fallback) and 14/24 body + 13/24 secondary. */
+  --font-ui: var(
+    --dsw-font-family,
+    -apple-system,
+    BlinkMacSystemFont,
+    'Segoe UI',
+    'PingFang SC',
+    'Hiragino Sans GB',
+    'Microsoft YaHei',
+    'Helvetica Neue',
+    Helvetica,
+    Arial,
+    sans-serif
+  );
+  --font-mono: var(
+    --ds-font-family-code,
+    'SF Mono',
+    'JetBrains Mono',
+    'Fira Code',
+    Consolas,
+    'Liberation Mono',
+    Menlo,
+    Courier,
+    'PingFang SC',
+    'Microsoft YaHei'
+  );
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-base: 14px;
+  --text-md: 14px;
+  --text-lg: 16px;
+  --leading-tight: 1.43;
+  --leading-normal: 1.7143;
+  --tracking-body: 0;
+
+  /* Geometry: thin borders, small radii, restrained whitespace. */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-pill: 999px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  --sidebar-width: 268px;
+  --sidebar-rail-width: 56px;
+  --aside-width: 300px;
+  /* Shared centered conversation width axis (matches live 3080 DSH: 710px chat / 742px composer). */
+  --dsh-chat-content-width: 710px;
+  --dsh-composer-card-max-width: calc(var(--dsh-chat-content-width) + 32px);
+  --dsh-composer-side-clearance: 24px;
+  --chat-content-width: var(--dsh-chat-content-width);
+  --md-measure: 76ch;
+  --header-height: 44px;
+  --rail-width: 34px;
+
+  --transition-fast: 120ms ease;
+  --transition-base: 180ms ease;
+}
+
+html[data-theme='dark'] {
+  --bg-base: var(--dsw-alias-bg-base, rgb(27, 27, 28));
+  --bg-document: var(--dsw-alias-bg-base, rgb(27, 27, 28));
+  --bg-panel: rgb(33, 34, 37);
+  --bg-elevated: var(--dsw-specific-input-major, rgb(39, 40, 44));
+  --bg-sunken: rgb(21, 21, 23);
+  --bg-hover: var(--dsw-alias-interactive-bg-hover, rgb(255 255 255 / 6%));
+  --bg-active: var(--dsw-alias-interactive-bg-hover-solid, rgb(255 255 255 / 9%));
+  --bg-selected: rgb(86 134 254 / 14%);
+  --bg-mask: rgb(0 0 0 / 48%);
+  --bg-bubble: var(--dsw-specific-bubble, rgb(43, 46, 53));
+  --bg-surface: rgb(255 255 255 / 4%);
+  --bg-code: rgb(18, 19, 22);
+  --bg-tool: rgb(255 255 255 / 3%);
+
+  --border-subtle: var(--dsw-alias-border-l3, rgb(255 255 255 / 7%));
+  --border-base: var(--dsw-alias-border-l2, rgb(255 255 255 / 11%));
+  --border-strong: rgb(255 255 255 / 16%);
+
+  --text-primary: var(--dsw-alias-label-primary, rgb(234, 236, 240));
+  --text-secondary: var(--dsw-alias-label-secondary, rgb(178, 183, 191));
+  --text-muted: var(--dsw-alias-label-tertiary, rgb(132, 138, 148));
+  --text-inverse: rgb(15, 17, 21);
+
+  --accent: var(--dsw-alias-state-business-primary, var(--static-deepseek-450));
+  --accent-hover: var(--static-deepseek-400);
+  --accent-soft: rgb(86 134 254 / 14%);
+  --accent-text: var(--static-deepseek-400);
+
+  --success: var(--static-green-400);
+  --success-soft: rgb(78 209 126 / 12%);
+  --danger: var(--static-red-400);
+  --danger-soft: rgb(242 90 90 / 12%);
+  --warning: var(--static-amber-400);
+  --warning-soft: rgb(247 173 49 / 14%);
+  --thinking: var(--static-violet-400);
+
+  --diff-add-bg: rgb(46 160 92 / 14%);
+  --diff-add-text: rgb(126, 231, 168);
+  --diff-del-bg: rgb(242 90 90 / 13%);
+  --diff-del-text: rgb(255, 158, 158);
+
+  --shadow-panel: var(--dsw-elevation-soft, 0 4px 20px rgb(0 0 0 / 35%));
+  --shadow-pop: var(--dsw-elevation-panel, 0 12px 32px rgb(0 0 0 / 50%));
+
+  --chrome-bg: var(--dsw-specific-sidebar-fill, rgb(21, 21, 23));
+  color-scheme: dark;
+}
+
+html[data-theme='light'] {
+  --bg-base: var(--dsw-alias-bg-base, #ffffff);
+  --bg-document: var(--dsw-alias-bg-base, #ffffff);
+  --bg-panel: rgb(249, 250, 251);
+  --bg-elevated: var(--dsw-specific-input-major, #ffffff);
+  --bg-sunken: rgb(243, 244, 246);
+  --bg-hover: var(--dsw-alias-interactive-bg-hover, rgb(0 0 0 / 4%));
+  --bg-active: var(--dsw-alias-interactive-bg-hover-solid, rgb(0 0 0 / 6%));
+  --bg-selected: rgb(65 118 230 / 9%);
+  --bg-mask: rgb(0 0 0 / 24%);
+  --bg-bubble: var(--dsw-specific-bubble, #eff6ff);
+  --bg-surface: rgb(249, 250, 251);
+  --bg-code: rgb(246, 247, 249);
+  --bg-tool: rgb(0 0 0 / 2.5%);
+
+  --border-subtle: var(--dsw-alias-border-l3, rgb(0 0 0 / 6%));
+  --border-base: var(--dsw-alias-border-l2, rgb(0 0 0 / 10%));
+  --border-strong: rgb(0 0 0 / 16%);
+
+  --text-primary: var(--dsw-alias-label-primary, rgb(15, 17, 21));
+  --text-secondary: var(--dsw-alias-label-secondary, rgb(97, 102, 107));
+  --text-muted: var(--dsw-alias-label-tertiary, rgb(129, 133, 140));
+  --text-inverse: rgb(255, 255, 255);
+
+  --accent: var(--dsw-alias-state-business-primary, var(--static-deepseek-500));
+  --accent-hover: var(--static-deepseek-450);
+  --accent-soft: rgb(65 118 230 / 10%);
+  --accent-text: var(--static-deepseek-500);
+
+  --success: rgb(24, 160, 76);
+  --success-soft: rgb(34 197 94 / 10%);
+  --danger: rgb(216, 45, 45);
+  --danger-soft: rgb(236 19 19 / 8%);
+  --warning: rgb(191, 122, 18);
+  --warning-soft: rgb(245 158 11 / 12%);
+  --thinking: rgb(124, 58, 237);
+
+  --diff-add-bg: rgb(34 197 94 / 12%);
+  --diff-add-text: rgb(20, 122, 63);
+  --diff-del-bg: rgb(236 19 19 / 9%);
+  --diff-del-text: rgb(176, 26, 26);
+
+  --shadow-panel: var(--dsw-elevation-soft, 0 2px 12px rgb(0 0 0 / 6%));
+  --shadow-pop: var(--dsw-elevation-panel, 0 8px 28px rgb(0 0 0 / 10%));
+
+  --chrome-bg: var(--dsw-specific-sidebar-fill, rgb(249, 250, 251));
+  color-scheme: light;
+}
+
+/* Syntax colors are alias-level so both themes read the same code block. */
+html[data-theme='dark'] {
+  --code-comment: rgb(118, 124, 133);
+  --code-keyword: rgb(198, 148, 255);
+  --code-string: rgb(150, 214, 160);
+  --code-number: rgb(247, 173, 49);
+  --code-function: rgb(122, 170, 255);
+  --code-type: rgb(120, 218, 214);
+  --code-punct: rgb(158, 165, 175);
+}
+
+html[data-theme='light'] {
+  --code-comment: rgb(122, 128, 136);
+  --code-keyword: rgb(128, 46, 178);
+  --code-string: rgb(24, 128, 56);
+  --code-number: rgb(176, 96, 8);
+  --code-function: rgb(32, 92, 196);
+  --code-type: rgb(15, 118, 118);
+  --code-punct: rgb(84, 89, 96);
+}
