@@ -597,8 +597,27 @@ class IgnorableEvent(_Event):
     ignorable: Literal[True] = True
 
 
+class AgentInboxSplicedData(_Open):
+    """Payload of ``agent/inbox/spliced`` (durable queue mutation)."""
+
+    target: Literal["next-turn", "next-step"]
+    start: int = 0
+    removedCount: int | None = None
+    inserted: list[UserMessage] = Field(default_factory=list)
+    outcome: Literal["canceled"] | None = None
+    discardedClaimIds: list[str] | None = None
+
+
+class AgentInboxSplicedEvent(_Event):
+    """Durable, non-surface mutation of one agent inbox list."""
+
+    type: Literal["agent/inbox/spliced"] = "agent/inbox/spliced"
+    data: AgentInboxSplicedData
+
+
 SessionEvent = Annotated[
     Union[
+        AgentInboxSplicedEvent,
         TurnStartEvent,
         TurnEndEvent,
         StepStartEvent,
@@ -636,6 +655,7 @@ SURFACE_EVENT_TYPES: frozenset[str] = frozenset(
 
 KNOWN_EVENT_TYPES: frozenset[str] = frozenset(
     {
+        "agent/inbox/spliced",
         "turn/start",
         "turn/end",
         "step/start",

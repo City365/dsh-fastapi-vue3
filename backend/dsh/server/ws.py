@@ -215,18 +215,16 @@ async def session_stream(websocket: WebSocket, session_id: str) -> None:
         return
 
     outbound: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(maxsize=STREAM_QUEUE_LIMIT)
-    snapshot = {"type": "snapshot", "payload": state.snapshot(session_id)}
-    unsubscribe_events = session.subscribe(
-        lambda event: _queue(outbound, {"type": "event", "event": dump_any(event)})
-    )
     unsubscribe_agent = None
     try:
         agent = state.agent_for(session_id)
     except HarnessError as error:
         await _reject(websocket, error.code, error.message, 4404)
-        with contextlib.suppress(Exception):
-            unsubscribe_events()
         return
+    snapshot = {"type": "snapshot", "payload": state.snapshot(session_id)}
+    unsubscribe_events = session.subscribe(
+        lambda event: _queue(outbound, {"type": "event", "event": dump_any(event)})
+    )
     prefix = getattr(agent, "active_stream_frames", None)
     if callable(prefix):
         snapshot["streamPrefix"] = prefix()

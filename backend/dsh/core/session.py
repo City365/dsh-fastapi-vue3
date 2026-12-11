@@ -74,6 +74,7 @@ from dsh.contracts.events import (
     ToolCallEvent,
     ToolResultEvent,
     TurnEndEvent,
+    AgentInboxSplicedEvent,
     TurnStartEvent,
     UserMessageEvent,
 )
@@ -96,6 +97,7 @@ __all__ = [
 ]
 
 _EVENT_CLASSES: dict[str, type[BaseModel]] = {
+    "agent/inbox/spliced": AgentInboxSplicedEvent,
     "turn/start": TurnStartEvent,
     "turn/end": TurnEndEvent,
     "step/start": StepStartEvent,

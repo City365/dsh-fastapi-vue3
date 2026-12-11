@@ -267,7 +267,6 @@ class Agent:
         turn_stopping_hooks: Sequence[Callable[..., Any]] | None = None,
     ) -> None:
         self.session = session
-        self.inbox = Inbox(on_next_turn_changed=lambda rows: self._emit({"type": "agent/queue", "messages": rows}))
         self._llm = llm
         self._tools = tools
         self._pipeline = pipeline
@@ -294,6 +293,7 @@ class Agent:
         # own initial/resume request/header anchor and tracks surface generation.
         self._request_header_logged = False
         self._request_surface_generation = self.session.surface.content_generation
+        self.inbox = Inbox(session, on_next_turn_changed=lambda rows: self._emit({"type": "agent/queue", "messages": rows}))
         self._restore_from_log()
 
     def on_turn_stopping(self, hook: Callable[..., Any]) -> Callable[[], None]:
@@ -712,6 +712,7 @@ class Agent:
             if first_attempt:
                 for message in step_messages:
                     self.session.append("user/message", message, surface_op="append")
+                self.inbox.commit_claims()
                 first_attempt = False
             self._write_request_header(turn, step, schemas)
             self._check_aborted()
