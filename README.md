@@ -63,6 +63,12 @@ C:\Users\Mr.luo\AppData\Local\Programs\Python\Python311\python.exe -m uvicorn ds
 - 有 `DEEPSEEK_API_KEY` 时用真实 DeepSeek 接口；没有时自动切到 **mock 适配器**（离线可跑通整条链路）。
 - 会话落盘在 `~/.dsh-py/sessions/<id>/session.v4.jsonl`。
 
+### Windows Standard 工具装配
+
+FastAPI 启动时由 `build_state()` 读取 `backend/dsh/preset/windows-standard.toml`，并通过已有加载器装配宿主插件。创建会话时指定 `agentPreset: "standard"`，该会话的工具视图按 DSH 0.2.2-rc.5 的名称顺序组装。Windows Standard 暴露 `pwsh`，屏蔽 `bash` 和 `apply_patch`。工作区及审批策略继续用于该会话的工具执行。后续装卸宿主工具插件会反映到下一次请求。
+
+`pwsh` 的每次调用使用独立 PowerShell 进程，接受 `timeoutMs`。当前的超时执行器不提供 DSH 的 PowerShell 后台任务提升行为。
+
 ### 前端
 
 ```powershell

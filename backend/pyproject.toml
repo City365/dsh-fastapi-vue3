@@ -22,6 +22,9 @@ dev = ["pytest>=8", "pytest-asyncio>=0.23", "anyio>=4"]
 [tool.setuptools.packages.find]
 include = ["dsh*"]
 
+[tool.setuptools.package-data]
+"dsh.preset" = ["windows-standard.toml"]
+
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]

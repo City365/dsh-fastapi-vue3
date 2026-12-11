@@ -61,14 +61,14 @@ class ToolRegistry:
 
         :returns: names in registration order.
         """
-        return list(self._tools)
+        return [tool.name for tool in self.list()]
 
     def schemas(self) -> list[ToolSchema]:
         """Project every definition into its model-facing schema.
 
         :returns: schemas in registration order.
         """
-        return [tool.to_schema() for tool in self._tools.values()]
+        return [tool.to_schema() for tool in self.list()]
 
 
 def build_registry(tools: list[ToolDefinition]) -> ToolRegistry:

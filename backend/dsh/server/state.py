@@ -59,6 +59,7 @@ from dsh.llm.runtime import LlmRuntime
 from dsh.mcp import McpManager
 from dsh.plan import EnterPlanModeTool, ExitPlanModeTool, PlanManager
 from dsh.preset import AgentPreset, PresetRegistry
+from dsh.preset.standard import load_windows_standard_tools
 from dsh.runtime import Context
 from dsh.sandbox import PermissionManager, SandboxExecutionPolicy, render_policy_context
 from dsh.schedule import ScheduleDeliveryReceipt, ScheduleManager, ScheduleRecord, ScheduleTaskTool
@@ -593,6 +594,7 @@ class AppState:
         self.schedules: ScheduleManager = ScheduleManager(home)
         self.skills: SkillLoader = SkillLoader(home)
         self.presets: PresetRegistry = PresetRegistry()
+        self.windows_standard_tools = load_windows_standard_tools(registry)
         self.mcp: McpManager = McpManager(home, attachment_store=self.attachments)
         self._agents: dict[str, Any] = {}
         self._sessions: dict[str, Session] = {}
@@ -733,6 +735,12 @@ class AppState:
         preset = self._session_preset(session)
         if preset is None:
             return True, None
+        if (
+            preset.id == "standard"
+            and self.windows_standard_tools is not None
+            and tool_name in self.windows_standard_tools.excluded
+        ):
+            return False, f'Tool "{tool_name}" is not available under Windows Standard.'
         if preset.allowedTools is not None and tool_name not in preset.allowedTools:
             return (
                 False,
@@ -1546,11 +1554,20 @@ class AppState:
             return None
 
     def _build_preset_tool_scope(self, session: Session) -> tuple[ToolRegistry, ToolPipeline] | None:
-        """Build an isolated tool registry and pipeline for presets with a persistent shell."""
+        """Select the tool registry and execution pipeline for a scoped preset."""
         preset = self._session_preset(session)
-        if preset is None or not preset.persistentShell:
+        if preset is None:
             return None
         workdir = session.header.cwd or self.settings.cwd or str(Path.cwd())
+        if preset.id == "standard" and self.windows_standard_tools is not None:
+            return self.windows_standard_tools, ToolPipeline(
+                self.windows_standard_tools,
+                cwd=workdir,
+                policy_gate=self._enforce_tool_policy,
+                spill_store=self.spill,
+            )
+        if not preset.persistentShell:
+            return None
         scoped_registry = ToolRegistry()
         persistent_tool = PersistentShellTool(self.persistent_shells)
         scoped_registry.register(persistent_tool)
@@ -2742,12 +2759,16 @@ class AppState:
             self.compaction.auto_enabled = cfg.agentLoop.autoCompact
 
         # 4. Terminal / shell command timeout and per-stream byte output ceiling
-        bash_tool = self.registry.resolve("bash")
-        if bash_tool is not None and callable(getattr(bash_tool, "configure", None)):
-            bash_tool.configure(
-                default_timeout_ms=cfg.terminal.timeoutMs,
-                max_output_bytes=cfg.terminal.maxOutputBytes,
-            )
+        standard_tools = self.windows_standard_tools
+        for tool in (
+            self.registry.resolve("bash"),
+            standard_tools.resolve("pwsh") if standard_tools is not None else None,
+        ):
+            if tool is not None and callable(getattr(tool, "configure", None)):
+                tool.configure(
+                    default_timeout_ms=cfg.terminal.timeoutMs,
+                    max_output_bytes=cfg.terminal.maxOutputBytes,
+                )
 
 
 def _is_index(value: Any) -> bool:

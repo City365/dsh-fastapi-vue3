@@ -12,13 +12,16 @@ from fastapi.testclient import TestClient
 from dsh.contracts import ToolRunContext, create_user_message, TextBlock
 from dsh.server.app import create_app
 from dsh.server.state import build_state
+from dsh.tools.bash import PwshTool
 from dsh.tools.persistent_shell import default_minimal_shell_tool_name
+from dsh.tools.read_image import ReadImageTool
 
 
 def test_create_session_persists_agent_preset_via_rest(tmp_path: Path) -> None:
     state = build_state(home=tmp_path / "home")
     app = create_app(state)
     client = TestClient(app)
+    assert client.post("/api/workspaces", json={"rootPath": str(tmp_path)}).status_code == 200
 
     res = client.post(
         "/api/sessions",
@@ -38,7 +41,9 @@ def test_create_session_persists_agent_preset_via_rest(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_minimal_preset_restricts_tools_and_prompt(tmp_path: Path) -> None:
+async def test_minimal_preset_restricts_tools_and_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     state = build_state(home=tmp_path / "home")
     state.permissions.default_preset = "danger-full-access"
 
@@ -66,7 +71,55 @@ async def test_minimal_preset_restricts_tools_and_prompt(tmp_path: Path) -> None
     assert minimal_tools == {expected_shell, "read_image"}
     shell_schema = next(s for s in minimal_schemas if getattr(s, "name", None) == expected_shell)
     assert "State is persistent across command calls and discussions with the user." in shell_schema.description
-    assert {"read", "write", "edit", "bash", "read_image"}.issubset(standard_tools)
+    assert {"read", "write", "edit", expected_shell, "read_image"}.issubset(standard_tools)
+    if sys.platform == "win32":
+        assert "bash" not in standard_tools
+        assert "apply_patch" not in standard_tools
+        schemas = standard_agent._effective_schemas()
+        assert [schema.name for schema in schemas] == sorted(standard_tools)
+
+        pwsh = next(schema for schema in schemas if schema.name == "pwsh")
+        assert "timeoutMs" in pwsh.parameters["properties"]
+        assert isinstance(standard_agent._tools.resolve("pwsh"), PwshTool)
+        with monkeypatch.context() as patch:
+            patch.setattr("dsh.tools.bash.shutil.which", lambda executable: executable if executable == "bash" else None)
+            result = await standard_agent._pipeline.execute(
+                call_id="missing-powershell",
+                name="pwsh",
+                arguments=json.dumps({"description": "Print a test marker", "command": "unused"}),
+                session_id=standard_session.id,
+                cwd=str(tmp_path),
+            )
+            assert result.isError
+            assert result.error.info.code == "SHELL_UNAVAILABLE"
+        for name in ("bash", "apply_patch"):
+            assert standard_agent._tools.resolve(name) is None
+            assert state.registry.resolve(name) is not None
+            result = await standard_agent._pipeline.execute(
+                call_id=f"rejected-{name}",
+                name=name,
+                arguments="{}",
+                session_id=standard_session.id,
+                cwd=str(tmp_path),
+            )
+            assert result.isError
+
+        for preset_id in ("ptc", "cordis"):
+            session = state.create_session(cwd=str(tmp_path), agent_preset=preset_id)
+            other_tools = {schema.name for schema in state.agent_for(session.id)._effective_schemas()}
+            assert {"bash", "apply_patch"}.issubset(other_tools)
+            assert "pwsh" not in other_tools
+
+        # Standard reads the live host registry after the Agent is created.
+        class LocalPluginTool(ReadImageTool):
+            name = "audit_temp_plugin"
+
+        dispose = state.registry.register(LocalPluginTool())
+        assert standard_agent._effective_schemas()[1].name == "audit_temp_plugin"
+        assert standard_agent._tools.resolve("audit_temp_plugin") is not None
+        dispose()
+        assert standard_agent._tools.resolve("audit_temp_plugin") is None
+        assert [schema.name for schema in standard_agent._effective_schemas()] == sorted(standard_tools)
 
     minimal_prompt = minimal_agent._assemble_prompt(minimal_agent._effective_schemas())
     assert "You are a helpful software engineer assistant." in minimal_prompt
