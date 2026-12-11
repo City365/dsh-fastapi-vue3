@@ -21,8 +21,9 @@ def _registry(request: Request) -> PluginRegistry:
     state = request.app.state.dsh
     reg = getattr(state, "plugins", None)
     if isinstance(reg, PluginRegistry):
+        reg.bind_state(state)
         return reg
-    reg = PluginRegistry(Path(state.home))
+    reg = PluginRegistry(Path(state.home), state=state)
     state.plugins = reg
     return reg
 
@@ -361,6 +362,18 @@ async def install_plugin(body: InstallPluginRequest, request: Request) -> Any:
         return JSONResponse(status_code=400, content={"error": {"code": "INVALID_PLUGIN", "message": str(err)}})
     except Exception as err:
         return JSONResponse(status_code=500, content={"error": {"code": "INSTALL_FAILED", "message": str(err)}})
+    if installed.get("loadError"):
+        return JSONResponse(
+            status_code=422,
+            content={
+                "error": {
+                    "code": "PLUGIN_LOAD_FAILED",
+                    "message": f'插件已复制，但后端入口加载失败：{installed["loadError"]}',
+                },
+                "plugin": installed,
+                "plugins": reg.list(),
+            },
+        )
     return {"plugin": installed, "plugins": reg.list()}
 
 
@@ -383,7 +396,11 @@ async def update_plugin_config(plugin_id: str, body: UpdatePluginConfigRequest, 
         updated = reg.update_config(plugin_id, body.config, state=state)
     except KeyError:
         return JSONResponse(status_code=404, content={"error": {"code": "PLUGIN_NOT_FOUND", "message": f'plugin "{plugin_id}" not found'}})
-    return {"plugin": updated}
+    return {
+        "plugin": updated,
+        "applied": bool(updated.get("configApplied", True)),
+        "requiresReload": bool(updated.get("requiresReload", False)),
+    }
 
 
 @router.delete("/{plugin_id}")

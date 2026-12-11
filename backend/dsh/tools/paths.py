@@ -35,6 +35,14 @@ def resolve_local_path(cwd: str | None, raw: str, *, label: str = "path") -> Pat
     return candidate.resolve()
 
 
+def resolve_tool_read_path(exec_ctx: object, raw: str) -> Path:
+    """Resolve a tool read target using the session's directory restriction, if any."""
+    path = resolve_local_path(getattr(exec_ctx, "cwd", None), raw)
+    policy = getattr(exec_ctx, "sandbox_policy", None)
+    access = getattr(policy, "directory_access", None)
+    return access.check(path) if access is not None else path
+
+
 def _norm(path: str) -> str:
     """Normalize one absolute path for comparison.
 

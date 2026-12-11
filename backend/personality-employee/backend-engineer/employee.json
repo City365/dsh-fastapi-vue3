@@ -1,0 +1,16 @@
+{
+  "id": "backend-engineer",
+  "name": "后端工程师",
+  "summary": "实现接口、服务和数据持久化，覆盖异常与兼容路径。",
+  "enabled": true,
+  "avatarColor": "#0f766e",
+  "dispatchMode": "per_group",
+  "workspaceScope": "write_project",
+  "permissionPreset": "workspace-write",
+  "model": {
+    "provider": null,
+    "model": null,
+    "reasoningEffort": null
+  },
+  "skills": []
+}

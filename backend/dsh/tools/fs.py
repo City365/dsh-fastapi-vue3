@@ -53,7 +53,7 @@ from .fs_support import (
     read_window,
     search_files,
 )
-from .paths import display_path, resolve_local_path
+from .paths import display_path, resolve_local_path, resolve_tool_read_path
 from .schema import validate_json_schema
 
 __all__ = ["EditTool", "GlobTool", "GrepTool", "ReadTool", "WriteTool", "LANG_BY_SUFFIX"]
@@ -206,7 +206,7 @@ class ReadTool(ToolDefinition):
         :returns: ``{path, offset, lines, totalLines}``.
         """
         raw, offset, limit = self._parse(args)
-        path = resolve_local_path(exec_ctx.cwd, raw)
+        path = resolve_tool_read_path(exec_ctx, raw)
         shown = display_path(exec_ctx.cwd, path)
         text = _read_text(path, shown)
         window = read_window(
@@ -663,14 +663,15 @@ class GlobTool(ToolDefinition):
         raw_root = args.get("path")
         if raw_root is not None and (not isinstance(raw_root, str) or raw_root.strip() == ""):
             raise ToolArgsError(["path must be a non-empty string when given"])
-        root = resolve_local_path(exec_ctx.cwd, raw_root if isinstance(raw_root, str) else ".")
+        root = resolve_tool_read_path(exec_ctx, raw_root if isinstance(raw_root, str) else ".")
         if not root.exists():
             raise FsError(f'cannot search "{raw_root}": not found', "FS_NOT_FOUND")
         if not root.is_dir():
             raise FsError(f'cannot search "{raw_root}": not a directory', "FS_NOT_DIRECTORY")
 
         entries: list[tuple[float, str]] = []
-        for path, relative in iter_files(root):
+        access = getattr(exec_ctx.sandbox_policy, "directory_access", None)
+        for path, relative in iter_files(root, allowed=access.allows if access else None):
             if not match_glob(pattern, relative):
                 continue
             try:
@@ -820,15 +821,17 @@ class GrepTool(ToolDefinition):
             include = None
         if include is not None and not isinstance(include, str):
             raise ToolArgsError(["include must be a string when given"])
-        root = resolve_local_path(exec_ctx.cwd, raw_path if isinstance(raw_path, str) else ".")
+        root = resolve_tool_read_path(exec_ctx, raw_path if isinstance(raw_path, str) else ".")
         if not root.exists():
             raise FsError(f'cannot search "{raw_path}": not found', "FS_NOT_FOUND")
+        access = getattr(exec_ctx.sandbox_policy, "directory_access", None)
         matches = search_files(
             root,
             pattern,
             include=include,
             max_matches=self._max_matches,
             max_line_bytes=self._max_line_bytes,
+            allowed=access.allows if access else None,
         )
         return {"matches": matches}
 

@@ -22,6 +22,7 @@ import importlib
 import inspect
 import json
 import logging
+from functools import cached_property
 import sys
 import os
 import pkgutil
@@ -65,7 +66,9 @@ from dsh.plan import EnterPlanModeTool, ExitPlanModeTool, PlanManager
 from dsh.preset import AgentPreset, PresetRegistry
 from dsh.preset.standard import load_windows_standard_tools
 from dsh.runtime import Context
+from dsh.plugins.personality_employees import EmployeeBindings, EmployeeCatalog, GROUP_DIRECTORY, SOURCE_ROOT
 from dsh.sandbox import PermissionManager, SandboxExecutionPolicy, render_policy_context
+from dsh.sandbox.roots import DirectoryAccess
 from dsh.schedule import ScheduleDeliveryReceipt, ScheduleManager, ScheduleRecord, ScheduleTaskTool
 from dsh.session.persistence_jsonl import JsonlSessionStore
 from dsh.session.projection import (
@@ -111,7 +114,7 @@ from dsh.tools.web import (
     make_deepseek_fetch_provider,
     make_deepseek_search_provider,
 )
-from dsh.workspace import WorkspaceFileService, WorkspaceStore
+from dsh.workspace import WorkspaceFileService, WorkspaceRecord, WorkspaceStore
 from .builtin_config import (
     BuiltinPluginConfig,
     load_builtin_config,
@@ -129,6 +132,10 @@ SESSIONS_DIRNAME = "sessions"
 """``<home>/sessions/<sessionId>/session.v4.jsonl``, matching the TS layout."""
 
 _UNSET = object()
+_EMPLOYEE_TOOLS = frozenset({
+    "read", "read_image", "glob", "grep", "write", "edit", "apply_patch",
+    "skill", "load_skill", "todo_write", "groupchat_read", "groupchat_members", "groupchat_post",
+})
 """Distinguishes "field omitted" from "field explicitly null" in a PUT body."""
 
 TITLE_PROVIDER_FALLBACK = "fallback"
@@ -607,6 +614,7 @@ class AppState:
         self.mcp: McpManager = McpManager(home, attachment_store=self.attachments)
         self._agents: dict[str, Any] = {}
         self._sessions: dict[str, Session] = {}
+        self._bridged_sessions: set[str] = set()
         self.search_index: SessionSearchIndex = SessionSearchIndex(
             home,
             store=store if isinstance(store, JsonlSessionStore) else None,
@@ -731,7 +739,8 @@ class AppState:
 
     def _session_preset(self, session: Session) -> AgentPreset | None:
         """Resolve the registered :class:`AgentPreset` active on ``session``, if any."""
-        preset_id = getattr(session.header, "agentPreset", None)
+        selected = session.last_event_of("agent-preset/selected")
+        preset_id = selected.data.agentPreset if selected else session.header.agentPreset
         if not isinstance(preset_id, str) or not preset_id.strip():
             return None
         try:
@@ -754,8 +763,51 @@ class AppState:
             and not (employee_scope is not None and employee_scope(session))
         )
 
+    @cached_property
+    def personality_employees(self) -> EmployeeCatalog:
+        return EmployeeCatalog()
+
+    @cached_property
+    def employee_bindings(self) -> EmployeeBindings:
+        return EmployeeBindings(self.home)
+
+    @staticmethod
+    def _is_employee_directory(session: Session) -> bool:
+        cwd = session.header.cwd
+        return bool(cwd and GROUP_DIRECTORY in (part.casefold() for part in Path(cwd).parts))
+
+    def _employee_access(self, session: Session) -> DirectoryAccess:
+        binding = self.employee_bindings.for_session(session.id)
+        if binding is None or not binding.active:
+            raise HarnessError("会话没有有效的个性员工绑定", "EMPLOYEE_NOT_BOUND")
+        employee = self.personality_employees.get(binding.employeeId).config
+        if not employee.enabled:
+            raise HarnessError(f"个性员工「{employee.name}」当前未启用", "EMPLOYEE_DISABLED")
+        owner = self.registered_workspace_for_cwd(session.header.cwd)
+        if owner is None or owner.id != binding.groupKey:
+            raise HarnessError("员工所属项目工作区已不可用", "WORKSPACE_REQUIRED")
+        project = Path(owner.rootPath).resolve(strict=True)
+        expected = project / GROUP_DIRECTORY / employee.id
+        if (
+            Path(binding.workspaceDir) != expected
+            or Path(session.header.cwd or "") != expected
+            or expected.resolve(strict=True) != expected
+        ):
+            raise HarnessError("员工会话目录与已登记路径不一致", "EMPLOYEE_PATH_UNSAFE")
+        write_root = project if employee.workspaceScope == "write_project" else expected
+        if employee.permissionPreset == "read-only" or session.id in binding.researchSessions:
+            write_root = None
+        return DirectoryAccess(
+            employee=expected,
+            read_root=expected if employee.workspaceScope == "isolated" else project,
+            write_root=write_root,
+            protected=(SOURCE_ROOT, self.home.resolve(), self.personality_employees.root),
+        )
+
     def _is_tool_allowed_by_preset(self, session: Session, tool_name: str) -> tuple[bool, str | None]:
-        """Check whether ``tool_name`` is permitted by ``session``'s active agent preset."""
+        """Check whether the session's tool restrictions permit this tool."""
+        if self._is_employee_directory(session) and tool_name not in _EMPLOYEE_TOOLS:
+            return False, f'工具「{tool_name}」在个性员工会话中不可用'
         preset = self._session_preset(session)
         if preset is None:
             return True, None
@@ -799,6 +851,13 @@ class AppState:
                 host_sections=lambda: self.prompt.sections,
                 policy_sections=lambda: self._windows_standard_policy_sections(session),
                 has_web_surface=standard_context.has_web_surface,
+            )
+        if self._is_employee_directory(session):
+            return SystemPromptAssembler(
+                cwd=workdir,
+                sections=tuple(extra_sections),
+                include_environment=True,
+                include_agent_instructions=False,
             )
         if preset is None:
             extras = list(extra_sections)
@@ -882,6 +941,13 @@ class AppState:
         """Inject active permission policy, plan-mode status, and team collaboration guidance."""
         if self.uses_windows_standard_context(session):
             return []
+        if self._is_employee_directory(session):
+            try:
+                access = self._employee_access(session)
+                instructions = access.check(access.employee / "AGENTS.md").read_text(encoding="utf-8")
+            except (HarnessError, OSError, UnicodeError) as error:
+                return [f"个性员工目录不可用：{error}。工具权限已关闭。"]
+            return [instructions, f"本次可读目录：{access.read_root}。可写目录：{access.write_root or '无'}。"]
         sections: list[str] = []
         preset = self._session_preset(session)
         if preset is None or preset.includeRuntimeContext:
@@ -915,6 +981,12 @@ class AppState:
         """Inject durable ``skill-catalog`` updates and ``/<skill>`` instructions before a step."""
         if self.uses_windows_standard_context(session):
             return []
+        access = None
+        if self._is_employee_directory(session):
+            try:
+                access = self._employee_access(session)
+            except (HarnessError, OSError):
+                return []
         tool_visible = (
             self.registry.resolve("skill") is not None
             and self._is_tool_allowed_by_preset(session, "skill")[0]
@@ -924,6 +996,7 @@ class AppState:
             session,
             claimed_messages,
             tool_visible=tool_visible,
+            allowed=access.allows if access is not None else None,
         )
 
     def _live_sessions_list(self) -> list[Session]:
@@ -1001,7 +1074,18 @@ class AppState:
             or self.settings.cwd
             or "."
         )
+        access = None
+        if sess is not None and self._is_employee_directory(sess):
+            try:
+                access = self._employee_access(sess)
+            except (HarnessError, OSError) as error:
+                return str(error)
+            exec_ctx.cwd = workspace_root = str(access.employee)
         mode = self.permissions.get_preset(session_id, session=sess)
+        if access is not None:
+            mode = "read-only" if access.write_root is None or mode == "read-only" else "workspace-write"
+            if mode == "read-only" and access.write_root is not None:
+                access = DirectoryAccess(access.employee, access.read_root, None, access.protected)
         allowed_exact = (str(plan_path),) if (plan_mode and plan_path) else ()
         exec_ctx.sandbox_policy = SandboxExecutionPolicy(
             mode=mode,
@@ -1009,9 +1093,26 @@ class AppState:
             additional_writable_roots=self.permissions.get_additional_writable_roots(session_id),
             session_id=session_id or None,
             allowed_exact_paths=allowed_exact,
+            directory_access=access,
         )
         exec_ctx.permissions = self.permissions
         exec_ctx.session = sess
+
+        # Generic plugin pre-execute waterfall gate (zero-cost no-op when no plugin subscribes).
+        plugin_verdict = await self.ctx.waterfall(
+            "tools/pre-execute",
+            {
+                "sessionId": session_id,
+                "session": sess,
+                "tool": tool,
+                "toolName": tool_name,
+                "args": parsed,
+                "execCtx": exec_ctx,
+            },
+            terminal=lambda _payload: None,
+        )
+        if isinstance(plugin_verdict, str) and plugin_verdict.strip():
+            return plugin_verdict.strip()
         return None
 
     # -- sessions ---------------------------------------------------------
@@ -1033,6 +1134,7 @@ class AppState:
             return cached
         loaded = self.store.get(session_id)
         self._sessions[session_id] = loaded
+        self._attach_session_hooks(loaded)
         return loaded
 
     def list_sessions(
@@ -1073,7 +1175,48 @@ class AppState:
         cached = self._sessions.get(session_id)
         if cached is not None:
             cached.header = header
-        return header.title or ""
+        resolved_title = header.title or ""
+        self.ctx.emit(
+            "sessions/changed",
+            {"kind": "renamed", "sessionId": session_id, "title": resolved_title},
+        )
+        return resolved_title
+
+    def registered_workspace_for_cwd(self, cwd: str | None) -> WorkspaceRecord | None:
+        """Find the active workspace owning an existing external absolute directory."""
+        path = self._external_directory(cwd)
+        if path is None:
+            return None
+        matches = []
+        for workspace in self.workspaces.list(include_archived=False):
+            root = self._external_directory(workspace.rootPath)
+            if root is not None and path.is_relative_to(root) and ".dsh-group" not in root.parts:
+                matches.append((len(root.parts), workspace))
+        return max(matches, key=lambda match: match[0])[1] if matches else None
+
+    @staticmethod
+    def _external_directory(cwd: str | None) -> Path | None:
+        if not cwd or not Path(cwd).is_absolute():
+            return None
+        try:
+            path = Path(cwd).resolve(strict=True)
+            if AppState.is_application_directory(path) or not path.is_dir():
+                return None
+        except (OSError, RuntimeError, ValueError):
+            return None
+        return path
+
+    @staticmethod
+    def is_application_directory(path: Path) -> bool:
+        """Whether a resolved directory lies inside this application's source checkout."""
+        return path.is_relative_to(Path(__file__).resolve().parents[3])
+
+    def require_workspace_cwd(self, cwd: str | None) -> str:
+        """Resolve an explicit directory owned by an active user workspace."""
+        path = self._external_directory(cwd)
+        if path is None or self.registered_workspace_for_cwd(str(path)) is None:
+            raise HarnessError("请先新建或选择一个工作区", "WORKSPACE_REQUIRED")
+        return str(path)
 
     def create_session(
         self,
@@ -1114,10 +1257,16 @@ class AppState:
             header_meta=header_meta or None,
         )
         self._sessions[session.id] = session
-        self.projections.attach(session)
+        self._attach_session_hooks(session)
         self._agents[session.id] = self._create_agent(session, call_config)
         self.ctx.emit("sessions/changed", {"kind": "created", "sessionId": session.id})
         return session
+
+    def _attach_session_hooks(self, session: Session) -> None:
+        self.projections.attach(session)
+        if session.id not in self._bridged_sessions:
+            self._bridged_sessions.add(session.id)
+            session.subscribe(lambda event: self.ctx.emit("session/event", {"session": session, "event": event}))
 
     def fork_session(
         self,
@@ -1149,7 +1298,7 @@ class AppState:
         except ValueError as error:
             raise HarnessError(str(error), "INVALID_REQUEST") from error
         self._sessions[forked.id] = forked
-        self.projections.attach(forked)
+        self._attach_session_hooks(forked)
         self.ctx.emit("sessions/changed", {"kind": "created", "sessionId": forked.id})
         return forked
 
@@ -1164,6 +1313,7 @@ class AppState:
             task.cancel()
         self._agents.pop(session_id, None)
         self._sessions.pop(session_id, None)
+        self._bridged_sessions.discard(session_id)
         self._pending.pop(session_id, None)
         if self.persistent_shells.has_live_shell(session_id):
             try:
@@ -1664,7 +1814,9 @@ class AppState:
                 if section.name in ("subagent:delegation", "subagent:role")
             )
             effective_prompt = self._build_session_prompt_assembler(session, child_sections)
-        if effective_prompt is None and self._session_preset(session) is not None:
+        if effective_prompt is None and (
+            self._session_preset(session) is not None or self._is_employee_directory(session)
+        ):
             effective_prompt = self._build_session_prompt_assembler(session)
         scoped_tools = self._build_preset_tool_scope(session)
         kwargs: dict[str, Any] = {"model": call_config}
@@ -2243,6 +2395,7 @@ class AppState:
         :param session_id: session being driven.
         :param agent: the agent to run.
         """
+        self.ctx.emit("agent/status", {"sessionId": session_id, "agent": agent, "status": "running"})
         try:
             while True:
                 self._pending.pop(session_id, None)
@@ -2255,6 +2408,8 @@ class AppState:
         except Exception:  # noqa: BLE001 - a failed turn is logged, the transport stays up
             logger.exception("agent run failed for session %s", session_id)
             self._pending.pop(session_id, None)
+        finally:
+            self.ctx.emit("agent/status", {"sessionId": session_id, "agent": agent, "status": "idle"})
 
     async def _maybe_generate_llm_title(self, session_id: str) -> None:
         """Upgrade a fallback title via LLM when ``titleProvider == 'llm'``."""
@@ -2307,6 +2462,9 @@ class AppState:
             if not task.done():
                 task.cancel()
         self._tasks.clear()
+        plugins = getattr(self, "plugins", None)
+        if plugins is not None:
+            plugins.dispose_all()
         self.multi_providers.dispose()
         self.ctx.dispose()
 
@@ -2597,10 +2755,15 @@ class AppState:
             )
             return False
         try:
-            setter(session_id, title, source=TITLE_PROVIDER_LLM)
+            header = setter(session_id, title, source=TITLE_PROVIDER_LLM)
         except (HarnessError, ValueError) as error:
             logger.warning("could not persist generated title for %s: %s", session_id, error)
             return False
+        resolved_title = getattr(header, "title", None) or title
+        self.ctx.emit(
+            "sessions/changed",
+            {"kind": "renamed", "sessionId": session_id, "title": resolved_title},
+        )
         return True
 
     # -- settings ---------------------------------------------------------
@@ -3095,7 +3258,7 @@ def build_state(home: Path | None = None) -> AppState:
     from dsh.plugins.context_insights import apply_context_prompt_sections
     from dsh.plugins.loader import PluginRegistry
 
-    state.plugins = PluginRegistry(root)
+    state.plugins = PluginRegistry(root, state=state)
     apply_context_prompt_sections(state)
     state.attach_compaction()
     state.apply_builtin_config()

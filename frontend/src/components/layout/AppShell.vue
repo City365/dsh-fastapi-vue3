@@ -510,7 +510,17 @@ watch(sessionId, (id) => {
   }
 }, { flush: 'sync' })
 
+function handlePluginSessionLink(event: MessageEvent): void {
+  if (event.origin !== window.location.origin || event.data?.type !== 'dsh:open-session') return
+  const frame = Array.from(document.querySelectorAll('iframe')).find(
+    item => item.contentWindow === event.source && new URL(item.src).pathname.startsWith('/api/plugins/'),
+  )
+  const id = event.data.sessionId
+  if (frame && typeof id === 'string' && id.trim()) handleOpenSession(id)
+}
+
 onMounted(() => {
+  window.addEventListener('message', handlePluginSessionLink)
   try {
     const saved = window.sessionStorage.getItem(activeSessionKey)
     if (saved && !sessionId.value) void sessionStore.openSession(saved)
@@ -574,6 +584,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  window.removeEventListener('message', handlePluginSessionLink)
   window.removeEventListener('pointerdown', onShellPointerDown, true)
   for (const dispose of shortcutDisposers) dispose()
   shortcutDisposers.length = 0

@@ -1,0 +1,16 @@
+{
+  "id": "doc-writer",
+  "name": "文档编写员",
+  "summary": "整理使用指南、接口说明和交接资料。",
+  "enabled": true,
+  "avatarColor": "#b45309",
+  "dispatchMode": "per_group",
+  "workspaceScope": "read_project",
+  "permissionPreset": "workspace-write",
+  "model": {
+    "provider": null,
+    "model": null,
+    "reasoningEffort": null
+  },
+  "skills": []
+}

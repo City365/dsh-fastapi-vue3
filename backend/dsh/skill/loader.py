@@ -11,8 +11,8 @@ import hashlib
 import json
 import os
 import re
-from collections.abc import Callable
 from pathlib import Path
+from collections.abc import Callable
 from typing import Any, Literal, Sequence
 
 from dsh.contracts import (
@@ -212,8 +212,9 @@ class SkillLoader:
 
     def _scan_dir(
         self, root: Path, source: SkillSource, *, standard: bool = False,
+        allowed: Callable[[Path], bool] | None = None,
     ) -> list[SkillDocument]:
-        if not root.is_dir():
+        if (allowed is not None and not allowed(root)) or not root.is_dir():
             return []
         docs: list[SkillDocument] = []
         for entry in sorted(root.iterdir(), key=lambda p: p.name.lower()):
@@ -225,7 +226,7 @@ class SkillLoader:
                 skill_file = entry
             else:
                 continue
-            if not skill_file.is_file():
+            if (allowed is not None and not allowed(skill_file)) or not skill_file.is_file():
                 continue
             try:
                 raw = skill_file.read_text(encoding="utf-8")
@@ -251,15 +252,17 @@ class SkillLoader:
             )
         return docs
 
-    def _discover_documents(self, cwd: str | Path | None = None) -> dict[str, SkillDocument]:
+    def _discover_documents(
+        self, cwd: str | Path | None = None, *, allowed: Callable[[Path], bool] | None = None,
+    ) -> dict[str, SkillDocument]:
         discovered: dict[str, SkillDocument] = {}
         # Load home skills first so workspace skills take precedence on name collisions.
-        if self._home is not None:
+        if self._home is not None and allowed is None:
             for doc in self._scan_dir(self._home / "skills", "home"):
                 discovered[doc.name] = doc
         if cwd is not None:
             workspace_skills = Path(cwd) / ".agents" / "skills"
-            for doc in self._scan_dir(workspace_skills, "workspace"):
+            for doc in self._scan_dir(workspace_skills, "workspace", allowed=allowed):
                 discovered[doc.name] = doc
         return discovered
 
@@ -278,11 +281,13 @@ class SkillLoader:
         result.sort(key=lambda item: item.name.lower())
         return result
 
-    def load_skill(self, name: str, cwd: str | Path | None = None) -> SkillDocument:
+    def load_skill(
+        self, name: str, cwd: str | Path | None = None, *, allowed: Callable[[Path], bool] | None = None,
+    ) -> SkillDocument:
         """Load one skill's frontmatter and full markdown body by ``name``."""
         if not name or not name.strip():
             raise HarnessError("skill name must be non-empty", "INVALID_REQUEST")
-        docs = self._discover_documents(cwd)
+        docs = self._discover_documents(cwd, allowed=allowed)
         target = name.strip()
         if target in docs:
             return docs[target]
@@ -352,7 +357,8 @@ class SkillTool(ToolDefinition):
         payload = args if isinstance(args, dict) else {}
         name = str(payload.get("name") or "")
         cwd = exec_ctx.cwd or None
-        doc = self._loader.load_skill(name, cwd=cwd)
+        access = getattr(exec_ctx.sandbox_policy, "directory_access", None)
+        doc = self._loader.load_skill(name, cwd=cwd, allowed=access.allows if access else None)
         if not is_model_invocable(doc):
             raise HarnessError(
                 f'skill "{doc.name}" is not available for model invocation',
@@ -390,7 +396,8 @@ class LoadSkillTool(ToolDefinition):
         payload = args if isinstance(args, dict) else {}
         name = str(payload.get("name") or "")
         cwd = exec_ctx.cwd or None
-        doc = self._loader.load_skill(name, cwd=cwd)
+        access = getattr(exec_ctx.sandbox_policy, "directory_access", None)
+        doc = self._loader.load_skill(name, cwd=cwd, allowed=access.allows if access else None)
         return {"skill": doc.to_dict()}
 
     def is_concurrency_safe(self, args: Any) -> bool:
@@ -620,6 +627,7 @@ def build_skill_pre_step_messages(
     *,
     tool_visible: bool = True,
     description_max_length: int = DEFAULT_CATALOG_DESCRIPTION_MAX_LENGTH,
+    allowed: Callable[[Path], bool] | None = None,
 ) -> list[UserMessage]:
     """Produce durable ``skill-catalog`` and ``skill-invocation`` injections before a step.
 
@@ -627,7 +635,7 @@ def build_skill_pre_step_messages(
     ``/<name>`` ``skill-invocation`` instructions closest to the model's answer.
     """
     cwd = getattr(getattr(session, "header", None), "cwd", None) or None
-    discovered = loader._discover_documents(cwd)
+    discovered = loader._discover_documents(cwd, allowed=allowed)
 
     injections: list[UserMessage] = []
 

@@ -1,0 +1,16 @@
+{
+  "id": "code-reviewer",
+  "name": "代码审查员",
+  "summary": "查找有证据的回归、权限和数据一致性问题。",
+  "enabled": true,
+  "avatarColor": "#9333ea",
+  "dispatchMode": "per_task",
+  "workspaceScope": "read_project",
+  "permissionPreset": "read-only",
+  "model": {
+    "provider": null,
+    "model": null,
+    "reasoningEffort": null
+  },
+  "skills": []
+}

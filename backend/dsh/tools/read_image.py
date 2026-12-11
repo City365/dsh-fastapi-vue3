@@ -24,7 +24,7 @@ from typing import Any
 from ..contracts.messages import ImageAttachmentRef, ImageBlock, TextBlock
 from ..contracts.tools import FileLocation, GenericCallView, ToolDefinition, ToolRunContext
 from .errors import FsError, ToolArgsError
-from .paths import display_path, resolve_local_path
+from .paths import display_path, resolve_tool_read_path
 
 __all__ = [
     "IMAGE_EXTENSIONS",
@@ -245,7 +245,7 @@ class ReadImageTool(ToolDefinition):
                 "IMAGE_UNSUPPORTED_FORMAT",
             )
 
-        resolved = resolve_local_path(exec_ctx.cwd, raw_path)
+        resolved = resolve_tool_read_path(exec_ctx, raw_path)
         shown = display_path(exec_ctx.cwd, resolved)
 
         if not resolved.exists():

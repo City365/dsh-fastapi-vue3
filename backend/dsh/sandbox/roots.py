@@ -27,6 +27,7 @@ from dsh.contracts.errors import HarnessError
 from dsh.contracts.events import SandboxMode
 
 __all__ = [
+    "DirectoryAccess",
     "SandboxExecutionPolicy",
     "SandboxInvalidRootError",
     "canonical_path",
@@ -50,6 +51,45 @@ class SandboxInvalidRootError(HarnessError):
 
 
 @dataclass(frozen=True)
+class DirectoryAccess:
+    """Hard read/write limits for a scoped employee tool invocation."""
+
+    employee: Path
+    read_root: Path
+    write_root: Path | None
+    protected: tuple[Path, ...]
+
+    def allows(self, target: Path, *, write: bool = False) -> bool:
+        return self._resolve_allowed(target, write=write) is not None
+
+    def _resolve_allowed(self, target: Path, *, write: bool) -> Path | None:
+        try:
+            resolved = target.resolve()
+        except (OSError, RuntimeError, ValueError):
+            return None
+        root = self.write_root if write else self.read_root
+        if root is None or not resolved.is_relative_to(root):
+            return None
+        if any(resolved.is_relative_to(path) for path in self.protected):
+            return None
+        if resolved.is_relative_to(self.employee):
+            if write and (resolved == self.employee / "AGENTS.md" or resolved.is_relative_to(self.employee / ".agents")):
+                return None
+        elif resolved.is_relative_to(self.employee.parent):
+            return None
+        return resolved
+
+    def check(self, target: Path, *, write: bool = False) -> Path:
+        from dsh.tools.errors import FsError
+
+        resolved = self._resolve_allowed(target, write=write)
+        if resolved is None:
+            action = "write" if write else "read"
+            raise FsError(f'employee directory policy denies {action} of "{target}"', "FS_SANDBOX_DENIED")
+        return resolved
+
+
+@dataclass(frozen=True)
 class SandboxExecutionPolicy:
     """Complete per-call file sandbox policy stamped onto a tool invocation."""
 
@@ -58,6 +98,7 @@ class SandboxExecutionPolicy:
     additional_writable_roots: tuple[str, ...] = ()
     session_id: str | None = None
     allowed_exact_paths: tuple[str, ...] = ()
+    directory_access: DirectoryAccess | None = None
 
 
 def canonical_path(path: str | Path) -> str:
@@ -191,6 +232,8 @@ def check_writable_target(
 
     Mirrors ``SandboxedFileSystem.checkedTarget`` in ``packages/fs/fs-sandbox/src/index.ts``.
     """
+    if policy.directory_access is not None:
+        return policy.directory_access.check(target, write=True)
     if policy.mode == "danger-full-access":
         return target
     # Re-canonicalize immediately before checking to narrow ancestor-symlink TOCTOU.

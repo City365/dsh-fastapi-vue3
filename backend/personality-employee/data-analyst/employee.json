@@ -1,0 +1,16 @@
+{
+  "id": "data-analyst",
+  "name": "数据分析师",
+  "summary": "核对数据口径、分析指标并交付可复核的结论。",
+  "enabled": true,
+  "avatarColor": "#0284c7",
+  "dispatchMode": "per_group",
+  "workspaceScope": "read_project",
+  "permissionPreset": "workspace-write",
+  "model": {
+    "provider": null,
+    "model": null,
+    "reasoningEffort": null
+  },
+  "skills": []
+}

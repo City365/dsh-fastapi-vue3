@@ -202,6 +202,10 @@ async def resolve_tool_sandbox_policy(
 
     raw_mode = args.get("sandbox_permissions")
     raw_just = args.get("justification")
+    if standing.directory_access is not None and raw_mode is not None:
+        raise SandboxEscalationError(
+            "员工目录权限不能通过工具调用扩大", "SANDBOX_ESCALATION_INVALID_ARGUMENT"
+        )
 
     # Repeating the standing mode needs no approval; blank justification without mode is ignored.
     if raw_mode is not None and raw_mode == standing.mode:
@@ -244,6 +248,8 @@ def map_fs_sandbox_error(
     from dsh.tools.errors import FsError
 
     if not isinstance(error, FsError) or error.code != "FS_SANDBOX_DENIED":
+        return error
+    if policy is not None and policy.directory_access is not None:
         return error
     mode: SandboxMode = policy.mode if policy is not None else "workspace-write"
     return FsError(

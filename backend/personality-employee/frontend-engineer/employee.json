@@ -1,0 +1,16 @@
+{
+  "id": "frontend-engineer",
+  "name": "前端工程师",
+  "summary": "实现页面、组件和交互，并验证真实界面。",
+  "enabled": true,
+  "avatarColor": "#2563eb",
+  "dispatchMode": "per_group",
+  "workspaceScope": "write_project",
+  "permissionPreset": "workspace-write",
+  "model": {
+    "provider": null,
+    "model": null,
+    "reasoningEffort": null
+  },
+  "skills": []
+}

@@ -1,0 +1,29 @@
+{
+  "id": "dsh-groupchat",
+  "name": "群聊 (dsh-groupchat)",
+  "version": "0.11.0",
+  "author": "ikun666666 (adapted for dsh-fastapi-vue3)",
+  "homepage": "https://github.com/ikun666666/dsh-groupchat",
+  "description": "给每个工程一个群聊：运行中的 AI 会话与人自动同群，支持跨工作区全局群、@ 唤醒离线会话、@创建成员、@群管理需求监督与聊天/现场/需求三视图。",
+  "origin": "local",
+  "backendEntry": "backend.py",
+  "uiEntry": "ui.html",
+  "conversationViews": [
+    {
+      "id": "plugin:groupchat",
+      "label": "群聊",
+      "uiEntry": "ui.html"
+    }
+  ],
+  "sidebarPanels": [
+    {
+      "id": "groupchat",
+      "label": "群聊",
+      "route": "/plugin/dsh-groupchat/groupchat"
+    }
+  ],
+  "dockTabs": [],
+  "slashCommands": [],
+  "settingsSchema": [],
+  "defaultConfig": {}
+}

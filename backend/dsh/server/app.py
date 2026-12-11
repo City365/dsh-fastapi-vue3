@@ -22,6 +22,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.routing import BaseRoute, Match
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from dsh import __version__ as server_version
@@ -50,6 +51,7 @@ ALLOWED_ORIGINS = ("http://127.0.0.1:5273", "http://localhost:5273")
 STATUS_BY_CODE: dict[str, int] = {
     "SESSION_NOT_FOUND": 404,
     "WORKSPACE_NOT_FOUND": 404,
+    "WORKSPACE_REQUIRED": 400,
     "TERMINAL_NOT_FOUND": 404,
     "FS_NOT_FOUND": 404,
     "FS_SANDBOX_DENIED": 403,
@@ -223,6 +225,44 @@ def _lifespan(state: AppState) -> Callable[[FastAPI], Any]:
     return lifespan
 
 
+class _DynamicPluginRoute(BaseRoute):
+    """Live ASGI dispatcher for enabled Python-native plugin FastAPI sub-apps."""
+
+    def __init__(self, state: AppState) -> None:
+        self._state = state
+
+    def matches(self, scope: Scope) -> tuple[Match, Scope]:
+        if scope.get("type") not in ("http", "websocket"):
+            return Match.NONE, {}
+        reg = getattr(self._state, "plugins", None)
+        if reg is None or not hasattr(reg, "enabled_sub_apps"):
+            return Match.NONE, {}
+        partial: tuple[Match, Scope] | None = None
+        for sub_app in reg.enabled_sub_apps():
+            for route in sub_app.router.routes:
+                match, child_scope = route.matches(scope)
+                if match == Match.FULL:
+                    return Match.FULL, {"_plugin_sub_app": sub_app, **child_scope}
+                if match == Match.PARTIAL and partial is None:
+                    partial = (Match.PARTIAL, {"_plugin_sub_app": sub_app, **child_scope})
+        if partial is not None:
+            return partial
+        return Match.NONE, {}
+
+    async def handle(self, scope: Scope, receive: Receive, send: Send) -> None:
+        sub_app = scope.get("_plugin_sub_app")
+        if sub_app is None:
+            raise StarletteHTTPException(status_code=404, detail="Not Found")
+        clean_scope = {
+            k: v
+            for k, v in scope.items()
+            if k not in ("_plugin_sub_app", "endpoint", "path_params", "route")
+        }
+        clean_scope["app"] = sub_app
+        sub_app.state.dsh = self._state
+        await sub_app(clean_scope, receive, send)
+
+
 def create_app(state: AppState, *, auth_token: str | None = None) -> FastAPI:
     """Build the transport application around one assembled state.
 
@@ -259,6 +299,7 @@ def create_app(state: AppState, *, auth_token: str | None = None) -> FastAPI:
     app.include_router(terminal_router)
     app.include_router(stream_router)
     app.include_router(mux_router)
+    app.router.routes.append(_DynamicPluginRoute(state))
     _install_error_handlers(app)
 
     dist = frontend_dist()

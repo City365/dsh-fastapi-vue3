@@ -18,6 +18,7 @@ import difflib
 import os
 import re
 from pathlib import Path
+from collections.abc import Callable
 from typing import Any, Iterable, Iterator
 
 from .errors import FsError
@@ -246,7 +247,9 @@ def match_glob(pattern: str, relative_path: str) -> bool:
     return bool(_glob_to_regex(pattern).match(relative_path))
 
 
-def iter_files(root: Path, *, include_hidden: bool = True) -> Iterator[tuple[Path, str]]:
+def iter_files(
+    root: Path, *, include_hidden: bool = True, allowed: Callable[[Path], bool] | None = None,
+) -> Iterator[tuple[Path, str]]:
     """Walk one root, yielding files and their root-relative paths.
 
     :param root: directory to walk.
@@ -254,17 +257,18 @@ def iter_files(root: Path, *, include_hidden: bool = True) -> Iterator[tuple[Pat
     :yields: ``(absolute path, relative posix path)`` for every regular file.
     """
     for current, directories, files in os.walk(root):
+        base = Path(current)
         directories[:] = sorted(
             name
             for name in directories
             if name not in VCS_EXCLUDES and (include_hidden or not name.startswith("."))
+            and (allowed is None or allowed(base / name))
         )
-        base = Path(current)
         for name in sorted(files):
             if not include_hidden and name.startswith("."):
                 continue
             path = base / name
-            if not path.is_file():
+            if (allowed is not None and not allowed(path)) or not path.is_file():
                 continue
             yield path, path.relative_to(root).as_posix()
 
@@ -302,6 +306,7 @@ def search_files(
     include: str | None = None,
     max_matches: int = GREP_MAX_MATCHES,
     max_line_bytes: int = GREP_MAX_LINE_BYTES,
+    allowed: Callable[[Path], bool] | None = None,
 ) -> list[dict[str, Any]]:
     """Search file contents with a Python regular expression.
 
@@ -322,7 +327,7 @@ def search_files(
     if root.is_file():
         candidates = [(root, root.name)]
     else:
-        candidates = iter_files(root)
+        candidates = iter_files(root, allowed=allowed)
 
     matches: list[dict[str, Any]] = []
     for path, relative in candidates:

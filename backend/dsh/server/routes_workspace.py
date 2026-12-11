@@ -172,10 +172,13 @@ async def create_workspace(body: CreateWorkspaceBody, request: Request) -> Any:
     """Create or deduplicate a workspace for an existing directory."""
     store = _workspace_store(request)
     raw_path = body.rootPath if body.rootPath is not None else (body.path or "")
+    state = getattr(request.app.state, "dsh", None)
     try:
         record = store.create(raw_path, name=body.name)
     except HarnessError as error:
         return _error_response(error)
+    if state is not None and hasattr(state, "ctx"):
+        state.ctx.emit("workspaces/changed", {"kind": "created", "workspace": record.to_dict()})
     return {"workspace": record.to_dict()}
 
 
@@ -198,6 +201,9 @@ async def update_workspace(
             record = store.touch(workspace_id)
     except HarnessError as error:
         return _error_response(error)
+    state = getattr(request.app.state, "dsh", None)
+    if state is not None and hasattr(state, "ctx"):
+        state.ctx.emit("workspaces/changed", {"kind": "updated", "workspace": record.to_dict()})
     return {"workspace": record.to_dict()}
 
 
@@ -209,6 +215,9 @@ async def delete_workspace(workspace_id: str, request: Request) -> Any:
         store.delete(workspace_id)
     except HarnessError as error:
         return _error_response(error)
+    state = getattr(request.app.state, "dsh", None)
+    if state is not None and hasattr(state, "ctx"):
+        state.ctx.emit("workspaces/changed", {"kind": "deleted", "workspaceId": workspace_id})
     return {"ok": True}
 
 

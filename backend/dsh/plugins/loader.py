@@ -19,16 +19,18 @@ inside ``<home>/plugins/<id>/``.
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import json
 import logging
 import os
 import re
 import shutil
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter
+from fastapi import APIRouter, FastAPI
 
 logger = logging.getLogger("dsh.plugins")
 
@@ -133,16 +135,52 @@ class PluginRecord:
     directory: Path | None
     enabled: bool = True
     config: dict[str, Any] = field(default_factory=dict)
+    appliedConfig: dict[str, Any] = field(default_factory=dict)
+    configApplied: bool = True
+    requiresReload: bool = False
     loadError: str | None = None
+    module: Any = None
+    scope: Any = None
     router: APIRouter | None = None
+    sub_app: FastAPI | None = None
+    routePrefix: str | None = None
+
+    @property
+    def metadata_only(self) -> bool:
+        """True when imported from an official Node/Cordis plugin without a Python runtime entry."""
+        return self.manifest.origin == "converted" and not self.manifest.backendEntry
+
+    @property
+    def backend_loaded(self) -> bool:
+        """True when a declared Python backend entry has been imported cleanly."""
+        return bool(self.manifest.backendEntry) and self.module is not None and self.loadError is None
+
+    @property
+    def runtime_status(self) -> str:
+        """Runtime load classification: ``error``, ``metadata_only``, ``disabled``, or ``loaded``."""
+        if self.loadError:
+            return "error"
+        if self.metadata_only:
+            return "metadata_only"
+        if not self.enabled and self.manifest.backendEntry and self.module is None:
+            return "disabled"
+        return "loaded"
 
     def to_wire(self) -> dict[str, Any]:
         return {
             **self.manifest.to_dict(),
             "enabled": self.enabled,
             "config": self.config,
+            "configApplied": self.configApplied,
+            "requiresReload": self.requiresReload,
             "directory": str(self.directory) if self.directory else None,
             "loadError": self.loadError,
+            "metadataOnly": self.metadata_only,
+            "loaded": self.runtime_status == "loaded",
+            "backendLoaded": self.backend_loaded,
+            "runtimeStatus": self.runtime_status,
+            "routePrefix": self.routePrefix,
+            "routeCount": len(self.router.routes) if self.router is not None else 0,
             "uiAssetUrl": (
                 f"/api/plugins/{self.manifest.id}/ui/{self.manifest.uiEntry.lstrip('/')}"
                 if self.directory and self.manifest.uiEntry
@@ -235,13 +273,26 @@ def load_builtin_manifests() -> list[PluginManifest]:
 class PluginRegistry:
     """Manages discovery, persistence, lifecycle, and dynamic loading of plugins."""
 
-    def __init__(self, home: Path) -> None:
+    def __init__(self, home: Path, *, state: Any = None) -> None:
         self.home = Path(home)
         self.plugins_dir = self.home / "plugins"
         self.state_path = self.home / STATE_FILENAME
+        self._state: Any = state
         self._records: dict[str, PluginRecord] = {}
         self._persisted: dict[str, dict[str, Any]] = self._read_state()
         self.reload()
+
+    def bind_state(self, state: Any) -> None:
+        """Bind the live ``AppState`` and activate enabled plugins that declare ``apply``."""
+        self._state = state
+        for rec in self._records.values():
+            if rec.enabled and rec.loadError is None and rec.scope is None and rec.module is not None:
+                self._activate_record(rec)
+
+    def dispose_all(self) -> None:
+        """Dispose all active plugin child scopes cleanly on shutdown."""
+        for rec in list(self._records.values()):
+            self._deactivate_record(rec)
 
     def _read_state(self) -> dict[str, dict[str, Any]]:
         if not self.state_path.is_file():
@@ -260,6 +311,7 @@ class PluginRegistry:
 
     def reload(self) -> list[PluginRecord]:
         """Re-scan built-in adapted plugins and ``<home>/plugins/*/dsh-plugin.json``."""
+        self.dispose_all()
         self._persisted = self._read_state()
         records: dict[str, PluginRecord] = {}
 
@@ -316,13 +368,31 @@ class PluginRegistry:
                     directory=child,
                     enabled=enabled,
                     config=cfg,
+                    appliedConfig=dict(cfg),
+                    configApplied=True,
+                    requiresReload=False,
                 )
-                if manifest.backendEntry:
+                if rec.enabled and manifest.backendEntry:
                     self._load_python_entry(rec)
+                    if rec.enabled and rec.loadError is None:
+                        self._activate_record(rec)
                 records[manifest.id] = rec
 
         self._records = records
         return list(records.values())
+
+    def _attach_router(self, rec: PluginRecord, router: APIRouter) -> None:
+        rec.router = router
+        sub_app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
+        raw_prefix = (router.prefix or "").strip()
+        if raw_prefix == "/api" or raw_prefix.startswith("/api/"):
+            sub_app.include_router(router)
+            rec.routePrefix = raw_prefix
+        else:
+            base_prefix = f"/api/plugins/{rec.manifest.id}"
+            sub_app.include_router(router, prefix=base_prefix)
+            rec.routePrefix = f"{base_prefix}{raw_prefix}"
+        rec.sub_app = sub_app
 
     def _load_python_entry(self, rec: PluginRecord) -> None:
         if rec.directory is None:
@@ -330,21 +400,107 @@ class PluginRegistry:
         entry_path = (rec.directory / rec.manifest.backendEntry).resolve()
         if not entry_path.is_file() or rec.directory.resolve() not in entry_path.parents:
             rec.loadError = f"backend entry not found: {rec.manifest.backendEntry}"
+            rec.enabled = False
+            rec.module = None
+            rec.router = None
+            rec.sub_app = None
+            rec.routePrefix = None
             return
         try:
             mod_name = f"dsh_ext_plugin_{re.sub(r'[^a-zA-Z0-9_]', '_', rec.manifest.id)}"
-            spec = importlib.util.spec_from_file_location(mod_name, str(entry_path))
-            if spec is None or spec.loader is None:
-                rec.loadError = "unable to build import spec"
-                return
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
+            plugin_dir_str = str(rec.directory.resolve())
+            inserted_sys_path = False
+            if plugin_dir_str not in sys.path:
+                sys.path.insert(0, plugin_dir_str)
+                inserted_sys_path = True
+            try:
+                spec = importlib.util.spec_from_file_location(mod_name, str(entry_path))
+                if spec is None or spec.loader is None:
+                    rec.loadError = "unable to build import spec"
+                    rec.enabled = False
+                    return
+                module = importlib.util.module_from_spec(spec)
+                sys.modules[mod_name] = module
+                spec.loader.exec_module(module)
+            finally:
+                if inserted_sys_path and plugin_dir_str in sys.path:
+                    sys.path.remove(plugin_dir_str)
+            rec.module = module
             router = getattr(module, "router", None)
             if isinstance(router, APIRouter):
-                rec.router = router
+                self._attach_router(rec, router)
         except Exception as err:
             rec.loadError = str(err)
+            rec.enabled = False
+            rec.module = None
+            rec.router = None
+            rec.sub_app = None
+            rec.routePrefix = None
             logger.warning("plugin %s backend load error: %s", rec.manifest.id, err)
+
+    def _activate_record(self, rec: PluginRecord) -> None:
+        """Mount a plugin's ``apply(ctx, state, config)`` into a dedicated reversible child scope."""
+        if not rec.enabled or rec.loadError is not None or rec.module is None:
+            return
+        if self._state is None or rec.scope is not None:
+            return
+        apply_fn = getattr(rec.module, "apply", None)
+        if not callable(apply_fn):
+            return
+        root_ctx = getattr(self._state, "ctx", None)
+        if root_ctx is None or not hasattr(root_ctx, "fork"):
+            return
+        scope = root_ctx.fork(label=f"plugin:{rec.manifest.id}")
+        try:
+            params = list(inspect.signature(apply_fn).parameters.values())
+            arity = len(params)
+            if arity >= 3:
+                result = apply_fn(scope, self._state, dict(rec.config))
+            elif arity == 2:
+                result = apply_fn(scope, self._state)
+            else:
+                result = apply_fn(scope)
+            rec.scope = scope
+            rec.appliedConfig = dict(rec.config)
+            rec.configApplied = True
+            rec.requiresReload = False
+            if isinstance(result, APIRouter):
+                self._attach_router(rec, result)
+            elif isinstance(result, dict) and isinstance(result.get("router"), APIRouter):
+                self._attach_router(rec, result["router"])
+        except Exception as err:
+            scope.dispose()
+            rec.scope = None
+            rec.loadError = f"plugin apply failed: {err}"
+            rec.enabled = False
+            rec.configApplied = False
+            rec.requiresReload = False
+            rec.router = None
+            rec.sub_app = None
+            rec.routePrefix = None
+            logger.exception("plugin %s apply() failed", rec.manifest.id)
+
+    def _deactivate_record(self, rec: PluginRecord) -> None:
+        """Unwind a plugin's child scope so every registered tool, listener, and gate disappears."""
+        if rec.scope is not None:
+            try:
+                rec.scope.dispose()
+            except Exception:  # noqa: BLE001 - teardown isolates each plugin
+                logger.exception("plugin %s dispose failed", rec.manifest.id)
+            rec.scope = None
+        if rec.module is not None and callable(getattr(rec.module, "apply", None)):
+            if getattr(rec.module, "router", None) is None:
+                rec.router = None
+                rec.sub_app = None
+                rec.routePrefix = None
+
+    def enabled_sub_apps(self) -> list[FastAPI]:
+        """Return FastAPI sub-apps for all currently enabled plugins with loaded routers."""
+        return [
+            rec.sub_app
+            for rec in self._records.values()
+            if rec.enabled and rec.loadError is None and rec.sub_app is not None
+        ]
 
     def list(self) -> list[dict[str, Any]]:
         return [rec.to_wire() for rec in self._records.values()]
@@ -364,9 +520,18 @@ class PluginRegistry:
             if state is not None:
                 apply_context_prompt_sections(state)
         else:
+            if state is not None and self._state is None:
+                self._state = state
             entry = self._persisted.setdefault(plugin_id, {})
             entry["enabled"] = rec.enabled
             self._write_state()
+            if rec.enabled:
+                rec.loadError = None
+                if rec.module is None and rec.manifest.backendEntry:
+                    self._load_python_entry(rec)
+                self._activate_record(rec)
+            else:
+                self._deactivate_record(rec)
         return rec.to_wire()
 
     def update_config(
@@ -387,17 +552,77 @@ class PluginRegistry:
             }
             if state is not None:
                 apply_context_prompt_sections(state)
+                rec.appliedConfig = dict(rec.config)
+                rec.configApplied = True
+                rec.requiresReload = False
+            else:
+                rec.configApplied = False
+                rec.requiresReload = True
         else:
+            if state is not None and self._state is None:
+                self._state = state
             rec.config = {**rec.config, **patch}
             entry = self._persisted.setdefault(plugin_id, {})
             entry["config"] = rec.config
             self._write_state()
+            self._apply_live_config(rec)
         return rec.to_wire()
+
+    def _apply_live_config(self, rec: PluginRecord) -> None:
+        """Apply updated ``rec.config`` to a running plugin or report ``requiresReload``."""
+        if not rec.enabled or not rec.manifest.backendEntry:
+            rec.appliedConfig = dict(rec.config)
+            rec.configApplied = True
+            rec.requiresReload = False
+            return
+
+        if rec.module is None:
+            self._load_python_entry(rec)
+        if rec.loadError is not None or rec.module is None:
+            rec.configApplied = False
+            rec.requiresReload = False
+            return
+
+        on_update = getattr(rec.module, "on_config_update", None)
+        if callable(on_update):
+            try:
+                params = list(inspect.signature(on_update).parameters.values())
+                if len(params) >= 2:
+                    on_update(self._state, dict(rec.config))
+                else:
+                    on_update(dict(rec.config))
+                rec.appliedConfig = dict(rec.config)
+                rec.configApplied = True
+                rec.requiresReload = False
+                return
+            except Exception as err:
+                rec.loadError = f"plugin config update failed: {err}"
+                rec.configApplied = False
+                rec.requiresReload = True
+                logger.exception("plugin %s on_config_update() failed", rec.manifest.id)
+                return
+
+        apply_fn = getattr(rec.module, "apply", None)
+        if callable(apply_fn):
+            root_ctx = getattr(self._state, "ctx", None) if self._state is not None else None
+            if self._state is not None and root_ctx is not None and hasattr(root_ctx, "fork"):
+                self._deactivate_record(rec)
+                rec.loadError = None
+                self._activate_record(rec)
+                return
+            rec.configApplied = False
+            rec.requiresReload = True
+            return
+
+        # Static router-only backend without apply()/on_config_update() cannot hot-apply config.
+        rec.configApplied = False
+        rec.requiresReload = True
 
     def uninstall(self, plugin_id: str) -> bool:
         rec = self._records.get(plugin_id)
         if rec is None or rec.directory is None:
             return False
+        self._deactivate_record(rec)
         shutil.rmtree(rec.directory, ignore_errors=True)
         self._persisted.pop(plugin_id, None)
         self._write_state()
@@ -405,10 +630,15 @@ class PluginRegistry:
         return True
 
     def install_local(self, source_path: str) -> dict[str, Any]:
-        """Install a native ``dsh-plugin.json`` plugin OR convert an official Node/Cordis DSH plugin directory."""
-        src = Path(source_path).expanduser().resolve()
+        """Install a native ``dsh-plugin.json`` plugin OR import metadata from a local official Node/Cordis plugin directory."""
+        raw_input = source_path.strip()
+        if not raw_input:
+            raise ValueError("请输入本地插件目录路径。")
+        if re.match(r"^(?:https?://|ssh://|git@|github:)", raw_input, re.IGNORECASE):
+            raise ValueError("当前仅支持安装本地插件目录路径，暂不支持直接从远程 URL 或 GitHub 地址安装。")
+        src = Path(raw_input).expanduser().resolve()
         if not src.is_dir():
-            raise ValueError(f"目录不存在：{src}")
+            raise ValueError(f"本地插件目录不存在（仅支持本地目录路径，不支持 npm 包名或远程地址）：{src}")
 
         if (src / MANIFEST_FILENAME).is_file():
             raw = json.loads((src / MANIFEST_FILENAME).read_text(encoding="utf-8"))
@@ -481,7 +711,7 @@ def convert_official_dsh_plugin(source_dir: Path, plugins_root: Path) -> PluginM
         shutil.rmtree(dest)
     dest.mkdir(parents=True, exist_ok=True)
 
-    # Generate an interactive HTML UI page that reads live session & plugin data via `/api`
+    # Generate a read-only metadata preview page; original Node/Cordis JS entrypoints are not executed in Python.
     ui_html = f"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -492,15 +722,17 @@ def convert_official_dsh_plugin(source_dir: Path, plugins_root: Path) -> PluginM
     body {{ margin: 0; padding: 24px 28px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif; color: #111827; background: #f9fafb; }}
     .card {{ background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 18px 20px; max-width: 820px; }}
     h1 {{ margin: 0 0 8px; font-size: 18px; display: flex; align-items: center; gap: 10px; }}
-    .badge {{ font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #eef2ff; color: #4338ca; font-weight: 500; }}
+    .badge {{ font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #fef3c7; color: #92400e; font-weight: 500; }}
     p {{ margin: 0 0 12px; font-size: 13px; color: #4b5563; line-height: 1.6; }}
+    .notice {{ margin: 0 0 12px; padding: 10px 12px; border-radius: 8px; background: #fffbeb; border: 1px solid #fde68a; color: #92400e; font-size: 12px; line-height: 1.5; }}
     pre {{ background: #f3f4f6; padding: 12px; border-radius: 8px; font-size: 12px; overflow-x: auto; }}
   </style>
 </head>
 <body>
   <div class="card">
-    <h1>{display_name} <span class="badge">v{version} · 已转换</span></h1>
-    <p>{description or "已从官方 DSH 插件目录导入并生成兼容清单。可在创造模式下让 Agent 继续完善其自定义逻辑与界面。"}</p>
+    <h1>{display_name} <span class="badge">v{version} · 仅导入元数据</span></h1>
+    <div class="notice">当前仅导入了官方插件的元数据与预览页，原始 Node/Cordis JS 入口未在 Python 运行时中加载。如需启用后端路由或工具能力，请在插件目录补充 <code>backendEntry</code>（Python 入口）。</div>
+    <p>{description or "已从官方 DSH 插件目录导入元数据与预览页。"}</p>
     <pre id="meta">正在读取当前会话信息…</pre>
   </div>
   <script>
@@ -510,6 +742,8 @@ def convert_official_dsh_plugin(source_dir: Path, plugins_root: Path) -> PluginM
       pluginId: {json.dumps(plugin_id)},
       sourcePackage: {json.dumps(raw_name)},
       version: {json.dumps(version)},
+      runtimeStatus: "metadata_only",
+      metadataOnly: true,
       sessionId: sid || '(全局视图)',
       pluginDir: {json.dumps(str(dest))},
     }}, null, 2);
@@ -525,7 +759,7 @@ def convert_official_dsh_plugin(source_dir: Path, plugins_root: Path) -> PluginM
         version=version,
         author=author,
         homepage=homepage,
-        description=description or f"从官方 DSH 插件 {raw_name} 转换导入。",
+        description=description or f"从官方 DSH 插件 {raw_name} 导入元数据（未加载原始 JS 入口）。",
         origin="converted",
         iconSvg=icon_svg,
         uiEntry="ui.html",

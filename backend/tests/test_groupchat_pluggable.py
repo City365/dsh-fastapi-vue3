@@ -1,0 +1,201 @@
+"""End-to-end plug/unplug verification for the external dsh-groupchat plugin.
+
+Proves strict pluggability:
+1. Core system has zero groupchat tools/routes before installation.
+2. Installing plugins/dsh-groupchat dynamically mounts 6 tools, SSE/HTTP routes,
+   requirement ticket lifecycle, workspace rename sync, and pre-execute gate.
+3. Disabling or uninstalling removes every tool, listener, gate, and route cleanly
+   with zero residual impact on core system operation.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from dsh.contracts import ToolRunContext
+from dsh.server.app import create_app
+from dsh.server.state import build_state
+
+PLUGIN_SRC = Path(__file__).resolve().parents[2] / "plugins" / "dsh-groupchat"
+GROUPCHAT_TOOLS = (
+    "groupchat_post",
+    "groupchat_read",
+    "groupchat_members",
+    "groupchat_nick",
+    "groupchat_requirement",
+    "groupchat_dispatch",
+)
+
+
+def test_groupchat_full_lifecycle_and_clean_unplug(tmp_path: Path) -> None:
+    assert (PLUGIN_SRC / "dsh-plugin.json").is_file()
+    state = build_state(tmp_path)
+    app = create_app(state)
+
+    with TestClient(app) as client:
+        # 1. Before installation: zero groupchat footprint in core host
+        for tool_name in GROUPCHAT_TOOLS:
+            assert state.registry.resolve(tool_name) is None
+        assert client.get("/api/plugins/dsh-groupchat/state").status_code == 404
+
+        # Create a workspace so a project group will be auto-populated
+        ws_dir = tmp_path / "demo-project"
+        ws_dir.mkdir()
+        ws_res = client.post("/api/workspaces", json={"rootPath": str(ws_dir), "name": "DemoProj"})
+        assert ws_res.status_code == 200
+        ws_id = ws_res.json()["workspace"]["id"]
+
+        # 2. Hot-install plugin from local directory
+        install = client.post("/api/plugins/install", json={"path": str(PLUGIN_SRC)})
+        assert install.status_code == 200, install.text
+        plugin_meta = install.json()["plugin"]
+        assert plugin_meta["id"] == "dsh-groupchat"
+        assert plugin_meta["runtimeStatus"] == "loaded"
+        assert plugin_meta["backendLoaded"] is True
+        assert plugin_meta["uiAssetUrl"] == "/api/plugins/dsh-groupchat/ui/ui.html"
+
+        # All 6 tools are now registered
+        for tool_name in GROUPCHAT_TOOLS:
+            assert state.registry.resolve(tool_name) is not None
+
+        # UI asset is served directly from plugin dir
+        ui_res = client.get("/api/plugins/dsh-groupchat/ui/ui.html")
+        assert ui_res.status_code == 200
+        assert "群聊" in ui_res.text
+
+        # State endpoint shows workspace group + global group
+        gc_state = client.get("/api/plugins/dsh-groupchat/state")
+        assert gc_state.status_code == 200
+        payload = gc_state.json()
+        assert payload["ok"] is True
+        groups_by_key = {g["key"]: g for g in payload["groups"]}
+        assert "__global__" in groups_by_key
+        assert ws_id in groups_by_key
+        assert groups_by_key[ws_id]["name"] == "DemoProj"
+
+        # Rename group syncs workspace title
+        ren = client.post(
+            "/api/plugins/dsh-groupchat/action",
+            json={"action": "rename", "group": ws_id, "name": "RenamedProj"},
+        )
+        assert ren.status_code == 200
+        assert ren.json()["ok"] is True
+        ws_after = state.workspaces.get(ws_id)
+        assert ws_after is not None and ws_after.name == "RenamedProj"
+
+        # Human posting a requirement creates ticket R1 and auto-creates 群管理
+        post_req = client.post(
+            "/api/plugins/dsh-groupchat/action",
+            json={"action": "post", "group": ws_id, "text": "请帮我修复登录页面的验证码刷新问题"},
+        )
+        assert post_req.status_code == 200
+        assert post_req.json()["ok"] is True
+
+        gc_after_post = client.get("/api/plugins/dsh-groupchat/state").json()
+        proj = {g["key"]: g for g in gc_after_post["groups"]}[ws_id]
+        assert proj["openRequirementId"] == "R1"
+        assert len(proj["requirements"]) == 1
+        assert proj["requirements"][0]["status"] == "new"
+        sup_members = [m for m in proj["members"] if m.get("role") == "supervisor"]
+        assert len(sup_members) == 1
+        sup_sid = sup_members[0]["id"]
+
+        # Supervisor converts R1 -> awaiting, then user manually approves -> approved
+        req_tool = state.registry.resolve("groupchat_requirement")
+        dispatch_tool = state.registry.resolve("groupchat_dispatch")
+        assert req_tool is not None and dispatch_tool is not None
+
+        import asyncio
+
+        sup_ctx = ToolRunContext(
+            session_id=sup_sid,
+            call_id="call-req-1",
+            name="groupchat_requirement",
+            arguments={},
+            cwd=str(ws_dir),
+        )
+
+        # Before approval, dispatch work must be rejected
+        pre_dispatch = asyncio.run(
+            dispatch_tool.execute({"purpose": "work", "requirement": "R1", "task": "修登录"}, sup_ctx)
+        )
+        assert pre_dispatch["ok"] is False
+
+        # Pre-execute waterfall gate also blocks supervisor mutating tools while ticket is 'new'
+        bash_tool = state.registry.resolve("bash")
+        if bash_tool is not None:
+            gate_verdict = asyncio.run(state._enforce_tool_policy(bash_tool, {"command": "echo hi"}, sup_ctx))
+            assert isinstance(gate_verdict, str) and "待转化" in gate_verdict
+
+        converted = asyncio.run(
+            req_tool.execute(
+                {
+                    "action": "convert",
+                    "requirement": "R1",
+                    "goal": "修复登录页验证码刷新异常",
+                    "acceptance": "点击刷新按钮重新拉取验证码\n无控制台报错",
+                    "constraints": "不改动后端鉴权接口",
+                    "deliverable": "前端登录组件修复",
+                },
+                sup_ctx,
+            )
+        )
+        assert converted["ok"] is True
+        assert converted["ticket"]["status"] == "awaiting"
+
+        # User clicks Approve
+        app_res = client.post(
+            "/api/plugins/dsh-groupchat/action",
+            json={"action": "approve", "group": ws_id, "ticketId": "R1"},
+        )
+        assert app_res.status_code == 200
+        assert app_res.json()["ok"] is True
+
+        # Now supervisor dispatch succeeds
+        dispatched = asyncio.run(
+            dispatch_tool.execute({"purpose": "work", "requirement": "R1", "task": "修复验证码刷新", "name": "前端小助手"}, sup_ctx)
+        )
+        assert dispatched["ok"] is True
+        assert dispatched["nick"] == "前端小助手"
+
+        # Global group add/remove member
+        worker_sid = dispatched["sessionId"]
+        add_g = client.post(
+            "/api/plugins/dsh-groupchat/action",
+            json={"action": "add-member", "group": "__global__", "sessionId": worker_sid},
+        )
+        assert add_g.status_code == 200 and add_g.json()["ok"] is True
+        rm_g = client.post(
+            "/api/plugins/dsh-groupchat/action",
+            json={"action": "remove-member", "group": "__global__", "sessionId": worker_sid},
+        )
+        assert rm_g.status_code == 200 and rm_g.json()["ok"] is True
+
+        # 3. Disable plugin: every tool, gate, and route vanishes immediately
+        dis = client.put("/api/plugins/dsh-groupchat/enabled", json={"enabled": False})
+        assert dis.status_code == 200
+        assert dis.json()["plugin"]["enabled"] is False
+        for tool_name in GROUPCHAT_TOOLS:
+            assert state.registry.resolve(tool_name) is None
+        assert client.get("/api/plugins/dsh-groupchat/state").status_code == 404
+
+        # Core host still works seamlessly after disabling
+        core_sess = client.post("/api/sessions", json={"title": "CoreStillWorks", "cwd": str(ws_dir)})
+        assert core_sess.status_code == 200
+
+        # 4. Re-enable -> Uninstall cleanly
+        re_en = client.put("/api/plugins/dsh-groupchat/enabled", json={"enabled": True})
+        assert re_en.status_code == 200
+        assert re_en.json()["plugin"]["enabled"] is True
+        assert client.get("/api/plugins/dsh-groupchat/state").status_code == 200
+
+        un = client.delete("/api/plugins/dsh-groupchat")
+        assert un.status_code == 200
+        assert un.json()["ok"] is True
+        for tool_name in GROUPCHAT_TOOLS:
+            assert state.registry.resolve(tool_name) is None
+        assert client.get("/api/plugins/dsh-groupchat/state").status_code == 404
+        assert not (tmp_path / "plugins" / "dsh-groupchat").exists()
