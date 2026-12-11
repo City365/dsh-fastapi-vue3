@@ -827,6 +827,15 @@ function onKeydown(event: KeyboardEvent): void {
         @retry="interaction.retryDraftAttachment(attachmentKey, $event)"
       />
 
+      <ul v-if="store.queuedMessages.length" class="composer__queue" aria-label="排队消息">
+        <li v-for="message in store.queuedMessages" :key="message.id">
+          <span>排队中</span>
+          <template v-for="(block, index) in message.content" :key="index">
+            {{ block.type === 'text' ? block.text : block.type === 'image' || block.type === 'file' ? block.attachment.name : '' }}
+          </template>
+        </li>
+      </ul>
+
       <textarea
         ref="textarea"
         v-model="draft"
@@ -934,6 +943,8 @@ function onKeydown(event: KeyboardEvent): void {
 </template>
 
 <style scoped>
+.composer__queue { margin: 0; padding: 6px 12px; list-style: none; overflow-wrap: anywhere; }
+.composer__queue li span { margin-right: 8px; opacity: .65; }
 .composer {
   position: relative;
   display: flex;

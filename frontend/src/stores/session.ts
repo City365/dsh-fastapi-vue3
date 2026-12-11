@@ -142,6 +142,7 @@ export const useSessionStore = defineStore('session', () => {
   const projections = shallowRef<Record<string, unknown>>({})
 
   /** Optimistic bubble shown between the submit click and the `user/message` echo. */
+  const queuedMessages = shallowRef<UserMessage[]>([])
   const pendingUser = shallowRef<{ text: string; time: number } | null>(null)
   const sending = ref(false)
   const sendError = ref<string | null>(null)
@@ -599,6 +600,7 @@ export const useSessionStore = defineStore('session', () => {
   // -------------------------------------------------------------------------
 
   function disconnect(): void {
+    queuedMessages.value = []
     connection?.close()
     connection = null
     connectionState.value = 'closed'
@@ -709,12 +711,16 @@ export const useSessionStore = defineStore('session', () => {
         switch (frame.type) {
           case 'snapshot':
             if (frame.payload?.header?.id !== sessionId.value) return
+            queuedMessages.value = frame.queuedMessages ?? []
             applySnapshot(frame.payload)
             resetLive()
             for (const chunk of frame.streamPrefix ?? []) applyStreamFrame(chunk)
             return
           case 'event':
             appendEvent(frame.event)
+            return
+          case 'queue':
+            queuedMessages.value = frame.messages
             return
           case 'stream':
             applyStreamFrame(frame.frame)
@@ -1100,6 +1106,7 @@ export const useSessionStore = defineStore('session', () => {
     loadingOlderEvents,
     oldestSeq,
     projections,
+    queuedMessages,
     pendingUser,
     sending,
     sendError,

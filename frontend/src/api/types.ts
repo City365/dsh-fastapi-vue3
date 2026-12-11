@@ -564,7 +564,8 @@ export interface StreamChunkFrame {
 }
 
 export type ServerFrame =
-  | { type: 'snapshot'; payload: Snapshot; streamPrefix?: StreamChunkFrame[] }
+  | { type: 'snapshot'; payload: Snapshot; streamPrefix?: StreamChunkFrame[]; queuedMessages?: UserMessage[] }
+  | { type: 'queue'; messages: UserMessage[] }
   | { type: 'event'; event: SessionEvent }
   | { type: 'stream'; frame: StreamChunkFrame }
   | { type: 'status'; status: SessionStatus }

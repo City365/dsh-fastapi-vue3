@@ -2169,7 +2169,8 @@ class AppState:
         agent = self.agent_for(session_id)
         cancel = getattr(agent, "cancel", None)
         if callable(cancel):
-            cancel()
+            self._pending.pop(session_id, None)
+            cancel(keep_inbox=True)
 
     async def wait_idle(self, session_id: str, timeout: float | None = 60.0) -> None:
         """Await the background turn until the session settles.

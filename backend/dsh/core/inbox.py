@@ -49,12 +49,13 @@ class Inbox:
         removes from the queues, before the claim is settled.
     """
 
-    def __init__(self, *, on_discarded: Any = None) -> None:
+    def __init__(self, *, on_discarded: Any = None, on_next_turn_changed: Any = None) -> None:
         self._queues: dict[InboxTarget, list[UserMessage]] = {"next-turn": [], "next-step": []}
         self._claim_pending: list[UserMessage] = []
         self._claim_interrupted: list[UserMessage] = []
         self._claim_discarded = False
         self._on_discarded = on_discarded
+        self._on_next_turn_changed = on_next_turn_changed
         self._insert_listeners: list[Any] = []
 
     def subscribe_inserted(self, listener: Any) -> Any:
@@ -75,6 +76,10 @@ class Inbox:
                 listener(target, message)
             except Exception:  # noqa: BLE001 - subscriber failure never drops inbox input
                 pass
+
+    def _changed(self, target: InboxTarget) -> None:
+        if target == "next-turn" and self._on_next_turn_changed is not None:
+            self._on_next_turn_changed(self.next_turn)
 
     # -- queries ----------------------------------------------------------
 
@@ -127,6 +132,7 @@ class Inbox:
         :param target: pending list to extend.
         """
         self._queues[target].append(message)
+        self._changed(target)
         self._notify_inserted(target, message)
 
     def append(self, target: InboxTarget, message: UserMessage) -> None:
@@ -144,6 +150,7 @@ class Inbox:
         :param message: message to prepend.
         """
         self._queues[target].insert(0, message)
+        self._changed(target)
         self._notify_inserted(target, message)
 
     def replace(self, message_id: str, new_message: UserMessage) -> bool:
@@ -158,6 +165,7 @@ class Inbox:
             return False
         target, index = location
         self._queues[target][index] = new_message
+        self._changed(target)
         return True
 
     def remove(self, message_id: str) -> bool:
@@ -171,6 +179,7 @@ class Inbox:
             return False
         target, index = location
         del self._queues[target][index]
+        self._changed(target)
         return True
 
     def clear(self) -> None:
@@ -183,6 +192,8 @@ class Inbox:
         for target in ("next-step", "next-turn"):
             removed = self._queues[target]
             self._queues[target] = []
+            if removed:
+                self._changed(target)
             if removed and self._on_discarded is not None:
                 for message in removed:
                     self._on_discarded(message)
@@ -201,6 +212,7 @@ class Inbox:
         self._queues["next-step"] = []
         if target == "next-turn" and self._queues["next-turn"]:
             claimed.append(self._queues["next-turn"].pop(0))
+            self._changed(target)
         self._claim_pending = claimed
         return list(claimed)
 
@@ -239,6 +251,8 @@ class Inbox:
         queued = {message.id for message in self._queues["next-turn"] + self._queues["next-step"]}
         returning = [message for message in claims if message.id not in queued]
         self._queues["next-turn"][0:0] = returning
+        if returning:
+            self._changed("next-turn")
 
     def _locate(self, message_id: str) -> tuple[InboxTarget, int] | None:
         """Locate one pending identity across both queues.

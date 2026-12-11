@@ -267,7 +267,7 @@ class Agent:
         turn_stopping_hooks: Sequence[Callable[..., Any]] | None = None,
     ) -> None:
         self.session = session
-        self.inbox = Inbox()
+        self.inbox = Inbox(on_next_turn_changed=lambda rows: self._emit({"type": "agent/queue", "messages": rows}))
         self._llm = llm
         self._tools = tools
         self._pipeline = pipeline
@@ -482,13 +482,14 @@ class Agent:
             if should_wake and self._on_wake_after_maintenance is not None:
                 self._on_wake_after_maintenance()
 
-    def cancel(self) -> None:
-        """Cancel the live activity and discard queued input.
+    def cancel(self, *, keep_inbox: bool = False) -> None:
+        """Cancel the live activity, optionally retaining queued input.
 
         A running turn settles at its next chunk or step boundary and writes
         ``turn/end{reason:{kind:"aborted",reason:{kind:"user"}}}``.
         """
-        self.inbox.clear()
+        if not keep_inbox:
+            self.inbox.clear()
         self._wake_requested = False
         if self._status is AgentStatus.running:
             self._abort.set()

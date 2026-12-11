@@ -12,6 +12,7 @@ sleeping for a fixed duration.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sys
@@ -525,6 +526,52 @@ def test_stream_pushes_snapshot_then_events(harness: Harness) -> None:
 
     settled = wait_until_idle(harness, session_id)
     assert "assistant/message" in event_types(settled)
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_queued_prompt_survives_reconnect(harness: Harness, monkeypatch: pytest.MonkeyPatch, stop: bool) -> None:
+    session_id = create_session(harness)["header"]["id"]
+    endpoint = f"/api/sessions/{session_id}"
+    agent = harness.state.agent_for(session_id)
+    release = asyncio.Event()
+    original = agent._run_step
+
+    async def gated(turn, step, messages):
+        if turn == 1 and step == 1:
+            await asyncio.wait_for(release.wait(), 10)
+        return await original(turn, step, messages)
+
+    monkeypatch.setattr(agent, "_run_step", gated)
+    client = harness.client
+    with client.websocket_connect(endpoint + "/stream") as socket:
+        client.post(endpoint + "/messages", json={"text": "first"}).raise_for_status()
+        while True:
+            frame = socket.receive_json()
+            if frame["type"] == "event" and frame["event"]["type"] == "step/start":
+                break
+        client.post(endpoint + "/messages", json={"text": "queued"}).raise_for_status()
+        while True:
+            frame = socket.receive_json()
+            if frame["type"] == "queue" and frame["messages"]:
+                queued = frame["messages"]
+                assert [m["content"][0]["text"] for m in queued] == ["queued"]
+                break
+    if stop:
+        client.post(endpoint + "/interrupt").raise_for_status()
+    with client.websocket_connect(endpoint + "/stream") as socket:
+        assert socket.receive_json()["queuedMessages"] == queued
+    client.portal.call(release.set)
+    client.portal.call(harness.state.wait_idle, session_id)
+    with client.websocket_connect(endpoint + "/stream") as socket:
+        assert socket.receive_json()["queuedMessages"] == (queued if stop else [])
+    if stop:
+        client.post(endpoint + "/messages", json={"text": "wake"}).raise_for_status()
+        client.portal.call(harness.state.wait_idle, session_id)
+    messages = read_snapshot(harness, session_id)["messages"]
+    texts = [m["content"][0]["text"] for m in messages if m["role"] == "user"]
+    assert texts.count("queued") == 1
+    if stop:
+        assert texts.index("queued") < texts.index("wake")
 
 
 def test_stream_rejects_unknown_session(harness: Harness) -> None:
