@@ -27,7 +27,7 @@ from dsh.tools.web import make_deepseek_fetch_provider
 
 
 def test_builtin_config_api_persistence_and_validation(tmp_path: Path) -> None:
-    app = create_app(home=tmp_path)
+    app = create_app(build_state(tmp_path))
     with TestClient(app) as client:
         res = client.get("/api/plugins/builtin/config")
         assert res.status_code == 200
@@ -139,9 +139,9 @@ async def test_subagent_limits_and_model_selection_enforce(tmp_path: Path) -> No
 
     # Releasing the first task frees capacity
     gate.set()
-    await mgr.wait_agent("root-1", first.id, timeout_s=2.0)
+    await mgr.wait_agent("root-1", first.id, timeout_seconds=2.0)
     second = await mgr.invoke("root-1", "task 2")
-    await mgr.wait_agent("root-1", second.id, timeout_s=2.0)
+    await mgr.wait_agent("root-1", second.id, timeout_seconds=2.0)
     assert second.status == "completed"
 
     # Model selection via AppState: defaultModel and allowModelChoice
@@ -163,14 +163,14 @@ async def test_subagent_limits_and_model_selection_enforce(tmp_path: Path) -> No
 
     # allowModelChoice=False ignores requested model and uses defaultModel
     rec1 = await state.subagents.invoke(parent.id, "first", model="mock/override-model")
-    await state.subagents.wait_agent(parent.id, rec1.id, timeout_s=2.0)
+    await state.subagents.wait_agent(parent.id, rec1.id, timeout_seconds=2.0)
     assert rec1.provider == "mock"
     assert rec1.model == "mock-custom-default"
 
     # allowModelChoice=True honors explicit requested model
     state.update_builtin_config_patch({"subagent": {"allowModelChoice": True}})
     rec2 = await state.subagents.invoke(parent.id, "second", model="mock/override-model")
-    await state.subagents.wait_agent(parent.id, rec2.id, timeout_s=2.0)
+    await state.subagents.wait_agent(parent.id, rec2.id, timeout_seconds=2.0)
     assert rec2.provider == "mock"
     assert rec2.model == "override-model"
 
@@ -207,13 +207,26 @@ async def test_web_search_and_fetch_config_enforces(tmp_path: Path) -> None:
     assert search_tool._max_results == 17
     assert fetch_tool.timeout_ms == 12_000
 
-    ctx = ToolRunContext(session_id=sess.id, call_id="c1", cwd=str(tmp_path))
+    search_ctx = ToolRunContext(
+        session_id=sess.id,
+        call_id="c1",
+        name="web_search",
+        arguments={"queries": ["test"]},
+        cwd=str(tmp_path),
+    )
     with pytest.raises(HarnessError) as s_err:
-        await search_tool.execute({"queries": ["test"]}, ctx)
+        await search_tool.execute({"queries": ["test"]}, search_ctx)
     assert s_err.value.code == "WEB_SEARCH_DISABLED"
 
+    fetch_ctx = ToolRunContext(
+        session_id=sess.id,
+        call_id="c2",
+        name="web_fetch",
+        arguments={"url": "https://example.com"},
+        cwd=str(tmp_path),
+    )
     with pytest.raises(HarnessError) as f_err:
-        await fetch_tool.execute({"url": "https://example.com"}, ctx)
+        await fetch_tool.execute({"url": "https://example.com"}, fetch_ctx)
     assert f_err.value.code == "WEB_FETCH_DISABLED"
 
     # DeepSeek Fetch API provider protocol
@@ -271,7 +284,7 @@ async def test_agent_loop_parallel_cap_and_auto_compact_toggle(tmp_path: Path) -
 
     # max_parallel_tools = 1 forces strict sequential execution
     agent_seq = Agent(
-        session,
+        session=session,
         llm=llm,
         tools=registry,
         pipeline=pipeline,
@@ -284,7 +297,7 @@ async def test_agent_loop_parallel_cap_and_auto_compact_toggle(tmp_path: Path) -
 
     # max_parallel_tools = 2 caps concurrency at 2
     agent_cap2 = Agent(
-        session,
+        session=session,
         llm=llm,
         tools=registry,
         pipeline=pipeline,
@@ -320,14 +333,18 @@ async def test_terminal_timeout_and_max_output_bytes_enforce(tmp_path: Path) -> 
     assert tool._default_timeout_ms == 15_000
     assert tool._max_output_bytes == 64
 
-    ctx = ToolRunContext(session_id="sess-term", call_id="c-term", cwd=str(tmp_path))
-    res = await tool.execute(
-        {
-            "description": "emit > 64 bytes",
-            "command": "echo " + ("A" * 200),
-        },
-        ctx,
+    args = {
+        "description": "emit > 64 bytes",
+        "command": "echo " + ("A" * 200),
+    }
+    ctx = ToolRunContext(
+        session_id="sess-term",
+        call_id="c-term",
+        name="bash",
+        arguments=args,
+        cwd=str(tmp_path),
     )
+    res = await tool.execute(args, ctx)
     assert res["timeoutMs"] == 15_000
     assert res["stdout"]["truncated"] is True
     assert len(res["stdout"]["text"].encode("utf-8")) <= 64
