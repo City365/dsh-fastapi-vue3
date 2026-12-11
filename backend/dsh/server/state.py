@@ -1063,6 +1063,7 @@ class AppState:
         *,
         up_to_turn: int | None = None,
         up_to_seq: int | None = None,
+        origin: str | None = None,
         title: str | None = None,
     ) -> Session:
         """Fork one session at an optional turn or sequence boundary.
@@ -1080,6 +1081,7 @@ class AppState:
                 source,
                 up_to_turn=up_to_turn,
                 up_to_seq=up_to_seq,
+                origin=origin,
                 title=title,
             )
         except ValueError as error:

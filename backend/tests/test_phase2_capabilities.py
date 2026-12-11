@@ -914,7 +914,7 @@ class TestForkSession:
         # 1. Fork up_to_turn=0 -> balanced, no ForkedTurnEnd needed, has session/end-seed(inherited=True)
         fork0 = fork_session(store, src, up_to_turn=0, title="Branch after turn 0")
         assert fork0.id != src.id
-        assert fork0.header.parentSession == src.id
+        assert fork0.header.parentSession is None
         assert fork0.header.isSeeded is True
         assert fork0.header.title == "Branch after turn 0"
         assert fork0.events[-1].type == "session/end-seed"
@@ -923,7 +923,7 @@ class TestForkSession:
 
         # 2a. Default fork (omitted boundary) stops at last completed turn/end (0.2.2-rc.5 parity)
         fork_default = fork_session(store, src)
-        assert fork_default.header.parentSession == src.id
+        assert fork_default.header.parentSession is None
         assert fork_default.header.isSeeded is True
         assert fork_default.header.title == "Original Session (fork)"
         assert fork_default.events[-1].type == "session/end-seed"
@@ -931,7 +931,7 @@ class TestForkSession:
 
         # 2b. Explicit mid-turn fork (up_to_seq=last_seq) closes dangling tool call, step/end, and turn/end(kind="forked")
         fork_open = fork_session(store, src, up_to_seq=src.last_seq)
-        assert fork_open.header.parentSession == src.id
+        assert fork_open.header.parentSession is None
         assert fork_open.header.isSeeded is True
         assert fork_open.header.title == "Original Session (fork)"
         types = [e.type for e in fork_open.events]
@@ -953,7 +953,7 @@ class TestForkSession:
         store.close()
         reopened_store = JsonlSessionStore(tmp_path / "sessions")
         reloaded = reopened_store.get(fork_open.id)
-        assert reloaded.header.parentSession == src.id
+        assert reloaded.header.parentSession is None
         assert reloaded.header.isSeeded is True
         assert reloaded.events[-1].type == "turn/end"
         assert reloaded.events[-1].data.reason.kind == "forked"
