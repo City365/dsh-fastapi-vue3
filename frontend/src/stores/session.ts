@@ -708,7 +708,10 @@ export const useSessionStore = defineStore('session', () => {
       onFrame(frame) {
         switch (frame.type) {
           case 'snapshot':
-            if (frame.payload?.header?.id === sessionId.value) applySnapshot(frame.payload)
+            if (frame.payload?.header?.id !== sessionId.value) return
+            applySnapshot(frame.payload)
+            resetLive()
+            for (const chunk of frame.streamPrefix ?? []) applyStreamFrame(chunk)
             return
           case 'event':
             appendEvent(frame.event)

@@ -213,7 +213,7 @@ async def session_stream(websocket: WebSocket, session_id: str) -> None:
         return
 
     outbound: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(maxsize=STREAM_QUEUE_LIMIT)
-    _queue(outbound, {"type": "snapshot", "payload": state.snapshot(session_id)})
+    snapshot = {"type": "snapshot", "payload": state.snapshot(session_id)}
     unsubscribe_events = session.subscribe(
         lambda event: _queue(outbound, {"type": "event", "event": dump_any(event)})
     )
@@ -225,6 +225,10 @@ async def session_stream(websocket: WebSocket, session_id: str) -> None:
         with contextlib.suppress(Exception):
             unsubscribe_events()
         return
+    prefix = getattr(agent, "active_stream_frames", None)
+    if callable(prefix):
+        snapshot["streamPrefix"] = prefix()
+    _queue(outbound, snapshot)
     subscribe = getattr(agent, "subscribe", None)
     if callable(subscribe):
         unsubscribe_agent = subscribe(lambda frame: _on_agent_frame(outbound, frame))

@@ -288,6 +288,7 @@ class Agent:
         self._cancelled = False
         self._turn = 0
         self._step = 0
+        self._active_chunks: list[TimedStreamChunk] | None = None
         self._idle_waiters: list[asyncio.Future[None]] = []
         # Match 0.2.2-rc.5 ReactLoopAgent: each attached Agent instance logs its
         # own initial/resume request/header anchor and tracks surface generation.
@@ -412,6 +413,17 @@ class Agent:
                 "step": self._step,
             }
         )
+
+    def active_stream_frames(self) -> list[dict[str, Any]]:
+        """Capture the current attempt at the same boundary as a new subscription."""
+        if self._active_chunks is None:
+            return []
+        frames = [{"frame": "start", "turn": self._turn, "step": self._step}]
+        for item in self._active_chunks:
+            frame = _chunk_frame(item.chunk)
+            if frame is not None:
+                frames.append(frame)
+        return frames
 
     def _emit_stream(self, frame: dict[str, Any]) -> None:
         """Publish one assistant-stream frame.
@@ -1016,6 +1028,7 @@ class Agent:
         stream_started = False
         try:
             self._check_aborted()
+            self._active_chunks = timed
             self._emit_stream({"frame": "start", "turn": turn, "step": step})
             stream_started = True
             async for chunk in stream:
@@ -1046,6 +1059,7 @@ class Agent:
                 )
             raise _StreamFailure(_failure_of(error)) from error
         finally:
+            self._active_chunks = None
             if stream_started:
                 self._emit_stream({"frame": "end", "turn": turn, "step": step})
 
