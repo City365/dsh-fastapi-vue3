@@ -13,7 +13,7 @@ import logging
 import re
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator
 
@@ -99,23 +99,9 @@ SUPERVISOR_PROMPT = "\n".join(
 
 _MENTION_RE = re.compile(r"@([^\s@,，。！？!?:：;；、()（）\[\]【】\"'<>]+)")
 
-_APPROVAL_WORDS = (
-    "认可",
-    "同意",
-    "批准",
-    "可以",
-    "行",
-    "好的",
-    "好，就",
-    "就这么干",
-    "开始吧",
-    "开工",
-    "按这个做",
-    "通过",
-    "ok",
-    "lgtm",
-    "approve",
-    "approved",
+_APPROVAL_RE = re.compile(
+    r"(?:我\s*)?(?:认可|同意|批准|通过)"
+    r"(?:(?:\s*(?:这个|当前)?需求(?:单)?)(?:\s*(r[0-9]+))?|\s*(r[0-9]+)|\s*开工)?"
 )
 _REJECTION_WORDS = (
     "退回",
@@ -165,15 +151,6 @@ _GATE_SAFE_TOOLS = frozenset(
         "load_skill",
         "web_search",
         "web_fetch",
-    }
-)
-_GATE_MUTATING_TOOLS = frozenset(
-    {
-        "write",
-        "edit",
-        "apply_patch",
-        "bash",
-        "persistent_shell",
     }
 )
 
@@ -251,14 +228,16 @@ def _looks_like_chitchat(text: str) -> bool:
     return False
 
 
-def _heuristic_verdict(text: str, has_awaiting: bool) -> str:
+def _heuristic_verdict(text: str, awaiting_ticket: str | None) -> str:
     """Return 'approve', 'reject', 'chitchat', or 'work'."""
     low = text.strip().lower()
-    if has_awaiting:
+    if awaiting_ticket is not None:
         if any(w in low for w in _REJECTION_WORDS):
             return "reject"
-        if any(w in low for w in _APPROVAL_WORDS) and len(text.strip()) <= 40:
-            return "approve"
+        approval = _APPROVAL_RE.fullmatch(low.rstrip("。！!.").rstrip())
+        if approval is not None:
+            requested = approval.group(1) or approval.group(2)
+            return "approve" if requested is None or requested == awaiting_ticket.lower() else "chitchat"
     if _looks_like_chitchat(text):
         return "chitchat"
     return "work"
@@ -399,8 +378,56 @@ class GroupChatCore:
             dormant=True,
             supervision=SUPERVISION_OFF,
         )
+        self._storage_path = state.home / "storages" / "dsh-groupchat" / "rooms.json"
+        self._saved_rooms: dict[str, Any] = {}
         self.precreate_workspace_groups()
+        self._restore_rooms()
         self.seed_known_sessions()
+
+    def _restore_rooms(self) -> None:
+        try:
+            stored = json.loads(self._storage_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        if stored["version"] != 1:
+            raise ValueError("unsupported groupchat room storage version")
+        self._msg_seq = stored["messageSeq"]
+        self._saved_rooms = stored["rooms"]
+        for key, data in self._saved_rooms.items():
+            group = self.groups.get(key)
+            if group is None:
+                continue
+            group.messages = [GroupMessage(**item) for item in data["messages"]][-MESSAGE_CAP:]
+            group.requirements = [RequirementTicket(**item) for item in data["requirements"]]
+            group.requirement_seq = data["requirementSeq"]
+            group.supervision = data["supervision"]
+            group.approval_mode = data["approvalMode"]
+            group.supervisor_id = data["supervisorId"]
+            if group.messages or group.requirements:
+                group.dormant = False
+
+    def _save_rooms(self) -> None:
+        rooms = {
+            key: {
+                "messages": [asdict(message) for message in group.messages],
+                "requirements": [asdict(ticket) for ticket in group.requirements],
+                "requirementSeq": group.requirement_seq,
+                "supervision": group.supervision,
+                "approvalMode": group.approval_mode,
+                "supervisorId": group.supervisor_id,
+            }
+            for key, group in self.groups.items()
+        }
+        if rooms == self._saved_rooms:
+            return
+        self._storage_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self._storage_path.with_suffix(".tmp")
+        temporary.write_text(
+            json.dumps({"version": 1, "messageSeq": self._msg_seq, "rooms": rooms}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        temporary.replace(self._storage_path)
+        self._saved_rooms = rooms
 
     def close(self) -> None:
         self._closed = True
@@ -416,6 +443,7 @@ class GroupChatCore:
     def notify(self) -> None:
         if self._closed:
             return
+        self._save_rooms()
         for q in list(self._subscribers):
             if q.empty():
                 try:
@@ -506,7 +534,7 @@ class GroupChatCore:
                 last_seen_at=updated_at,
             )
             # Adopt existing supervisor by reserved name across restarts
-            if nick in SUPERVISOR_NAMES and group.supervisor_id is None:
+            if group.supervisor_id == sid or (nick in SUPERVISOR_NAMES and group.supervisor_id is None):
                 group.supervisor_id = sid
                 if nick != SUPERVISOR_NAME:
                     try:
@@ -1054,7 +1082,7 @@ class GroupChatCore:
 
     def _build_supervisor_wake_text(self, group: GroupRoom, detail: str) -> str:
         ticket = self.open_ticket(group)
-        mode_desc = "自动（用户口头回复即可认可）" if group.approval_mode == "auto" else "手工（需用户点击需求卡片上的「认可」按钮）"
+        mode_desc = "自动（请明确回复「认可需求 R1」，将 R1 换成当前单号）" if group.approval_mode == "auto" else "手工（需用户点击需求卡片上的「认可」按钮）"
         if ticket is not None:
             ticket_line = f"当前在办需求单：{ticket.id}（状态：{_ticket_state_label(ticket)}）｜原话：{ticket.raw[:200]}"
         else:
@@ -1100,14 +1128,15 @@ class GroupChatCore:
         if ticket.deliverable:
             parts.append(f"交付：{ticket.deliverable}")
         if ticket.status == "awaiting":
-            parts.append("（认可或要改，直接回我一句，或在需求看板点击按钮）")
+            parts.append(f"（可回复「认可需求 {ticket.id}」，或在需求看板点击认可或退回）")
         return "\n".join(parts)
 
     def _book_human_requirement(self, group: GroupRoom, text: str) -> None:
         if group.is_global or group.supervision == SUPERVISION_OFF:
             return
         open_t = self.open_ticket(group)
-        verdict = _heuristic_verdict(text, has_awaiting=(open_t is not None and open_t.status == "awaiting"))
+        awaiting = open_t.id if open_t is not None and open_t.status == "awaiting" else None
+        verdict = _heuristic_verdict(text, awaiting_ticket=awaiting)
 
         if open_t is not None and open_t.status == "awaiting":
             if group.approval_mode == "auto" and verdict == "approve":
@@ -1225,32 +1254,28 @@ class GroupChatCore:
             if not group.is_global and group.supervisor_id == session_id:
                 supervised_group = group
                 break
-        if supervised_group is None or supervised_group.supervision == SUPERVISION_OFF:
+        if supervised_group is None:
             return await next_fn()
 
         ticket = self.open_ticket(supervised_group)
-        if ticket is None or ticket.status != "new":
+        if ticket is None or ticket.status not in ("new", "awaiting"):
             return await next_fn()
 
         if tool_name in _GATE_SAFE_TOOLS:
             return await next_fn()
-        if tool_name == "groupchat_dispatch":
-            purpose = str(args.get("purpose") or "work").strip().lower()
-            if purpose == "research":
-                return await next_fn()
-            return (
-                f"需求单 {ticket.id} 尚未完成转化并获用户认可，禁止执行 groupchat_dispatch(purpose='work')。"
-                "请先调用 groupchat_requirement(action='convert', ...) 贴出需求转化卡片等待认可。"
-            )
-        if tool_name in _GATE_MUTATING_TOOLS and ticket.strikes < 2:
-            ticket.strikes += 1
-            self.notify()
-            return (
-                f"你是群管理，且当前需求单 {ticket.id} 仍处于「待转化」状态。"
-                f"在用户认可前禁止调用 `{tool_name}` 动手修改或执行命令（第 {ticket.strikes}/2 次拦截）。"
-                "请先调用 groupchat_requirement(action='convert') 完成需求转化。"
-            )
-        return await next_fn()
+        if (
+            tool_name == "groupchat_dispatch"
+            and str(args.get("purpose") or "").strip().lower() == "research"
+            and isinstance(args.get("employee"), str)
+            and args["employee"].strip()
+            and not args.get("target")
+        ):
+            # Employee research sessions are constrained by the host's read-only policy.
+            return await next_fn()
+        return (
+            f"当前需求单 {ticket.id} 处于「{_ticket_state_label(ticket)}」状态。"
+            f"在用户认可前禁止调用 {tool_name}，请先完成需求转化并等待认可。"
+        )
 
     # -- Unified posting path ---------------------------------------------
 
@@ -1412,6 +1437,7 @@ class GroupChatCore:
         # Requirement booking & forced supervisor supervision
         if sender_kind == "human":
             self._book_human_requirement(group, clipped)
+            self.notify()
         elif sender_kind == "agent" and not group.is_global:
             if group.supervisor_id and sender_session_id != group.supervisor_id:
                 self.notify_supervisor(group, f"成员「{sender_name}」在群里发了消息：{clipped}")
