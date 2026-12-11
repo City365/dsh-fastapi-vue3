@@ -172,6 +172,19 @@ export function resolveNode(event: SessionEvent, lookup: NodeLookup): NodeDescri
     case 'user/message': {
       const message = event.data as unknown as UserMessage
       const source = message.source as { kind?: string; compactionId?: string }
+      if (source?.kind === 'runtime-context' || source?.kind === 'time-context' || source?.kind === 'skill-catalog') {
+        return {
+          kind: 'context-injection',
+          component: NODE_COMPONENTS['context-injection'],
+          key,
+          props: {
+            title: '注入上下文',
+            content: message.content,
+            producer: source.kind,
+            form: source.kind,
+          },
+        }
+      }
       const time = typeof message.time === 'number' ? message.time : event.time
       // A checkpoint is not human input: the flow renders it as a compaction card.
       const checkpoint =

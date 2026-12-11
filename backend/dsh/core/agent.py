@@ -277,6 +277,9 @@ class Agent:
         self._tool_filter = tool_filter
         self._dynamic_prompt_provider = dynamic_prompt_provider
         self._pre_step_provider = pre_step_provider
+        self.request_context_provider: Callable[
+            [int, int, Sequence[UserMessage], bool], Sequence[UserMessage]
+        ] | None = None
         self._turn_stopping_hooks: list[Callable[..., Any]] = list(turn_stopping_hooks or ())
         self._status = AgentStatus.idle
         self._sinks: list[Callable[[dict[str, Any]], None]] = []
@@ -558,18 +561,16 @@ class Agent:
     def _assemble_prompt(self, schemas: Sequence[Any]) -> str:
         """Invoke the prompt assembler, passing session ``cwd`` and dynamic sections when supported."""
         session_cwd = self.session.header.cwd
-        base_text: str
-        if session_cwd:
-            try:
-                params = inspect.signature(self._prompt.assemble).parameters
-            except (TypeError, ValueError):
-                params = {}
-            if "cwd" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
-                base_text = self._prompt.assemble(tools=schemas, cwd=session_cwd)
-            else:
-                base_text = self._prompt.assemble(tools=schemas)
-        else:
-            base_text = self._prompt.assemble(tools=schemas)
+        try:
+            params = inspect.signature(self._prompt.assemble).parameters
+        except (TypeError, ValueError):
+            params = {}
+        options: dict[str, Any] = {"tools": schemas}
+        if session_cwd and ("cwd" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())):
+            options["cwd"] = session_cwd
+        if "model" in params:
+            options["model"] = self._call_config().model
+        base_text = self._prompt.assemble(**options)
 
         if self._dynamic_prompt_provider is not None:
             try:
@@ -709,11 +710,17 @@ class Agent:
                         ) from error
                     raise
             self._write_system_message(turn, step, schemas)
+            context_messages = (
+                self.request_context_provider(turn, step, step_messages if first_attempt else (), first_attempt)
+                if self.request_context_provider is not None else ()
+            )
             if first_attempt:
                 for message in step_messages:
                     self.session.append("user/message", message, surface_op="append")
                 self.inbox.commit_claims()
                 first_attempt = False
+            for message in context_messages:
+                self.session.append("user/message", message, surface_op="append")
             self._write_request_header(turn, step, schemas)
             self._check_aborted()
             try:

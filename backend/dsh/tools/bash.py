@@ -203,6 +203,7 @@ class BashTool(ToolDefinition):
 
     result_card = "terminal"
     name = "bash"
+    timeout_parameter = "timeout_ms"
     description = DESCRIPTION
     parameters = {
         "type": "object",
@@ -283,17 +284,17 @@ class BashTool(ToolDefinition):
             violations.append("command must be a non-empty string")
         if description.strip() == "":
             violations.append("description must be a non-empty string")
-        timeout_ms = args.get("timeout_ms")
+        timeout_ms = args.get(self.timeout_parameter)
         if timeout_ms is not None:
             if not isinstance(timeout_ms, int) or isinstance(timeout_ms, bool) or timeout_ms <= 0:
-                violations.append(f"timeout_ms must be a positive integer, got {timeout_ms!r}")
+                violations.append(f"{self.timeout_parameter} must be a positive integer, got {timeout_ms!r}")
             elif timeout_ms > MAX_TIMEOUT_MS:
-                violations.append(f"timeout_ms must be no greater than {MAX_TIMEOUT_MS}")
+                violations.append(f"{self.timeout_parameter} must be no greater than {MAX_TIMEOUT_MS}")
         if violations:
             raise ToolArgsError(violations)
 
         if getattr(exec_ctx, "sandbox_policy", None) is not None:
-            sandbox_policy = await resolve_tool_sandbox_policy("bash", args, exec_ctx, subject="command")
+            sandbox_policy = await resolve_tool_sandbox_policy(self.name, args, exec_ctx, subject="command")
         else:
             from ..sandbox.roots import SandboxExecutionPolicy
 
@@ -650,6 +651,33 @@ async def _terminate(process: asyncio.subprocess.Process) -> None:
             return
     with contextlib.suppress(Exception):
         await asyncio.wait_for(process.wait(), timeout=5)
+
+
+class PwshTool(BashTool):
+    """Run a fresh PowerShell command under the same policy as other shell tools."""
+
+    name = "pwsh"
+    timeout_parameter = "timeoutMs"
+    parameters = {
+        **BashTool.parameters,
+        "properties": {
+            ("timeoutMs" if name == "timeout_ms" else name): spec
+            for name, spec in BashTool.parameters["properties"].items()
+        },
+    }
+
+    def __init__(self) -> None:
+        super().__init__(shell="pwsh")
+
+    def _executor(self) -> tuple[str, ...]:
+        for name in ("pwsh", "powershell"):
+            prefix = SHELLS[name]
+            if shutil.which(prefix[0]):
+                return prefix
+        raise HarnessError(
+            "no PowerShell executable (pwsh or powershell) was found on PATH",
+            "SHELL_UNAVAILABLE",
+        )
 
 
 TOOLS: list[ToolDefinition] = [BashTool()]

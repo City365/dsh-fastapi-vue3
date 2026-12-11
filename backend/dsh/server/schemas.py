@@ -223,6 +223,7 @@ class SendMessageRequest(WireModel):
     text: str = ""
     mode: Literal["next-turn", "next-step"] = "next-turn"
     attachments: list[str] = Field(default_factory=list)
+    clientTimeZone: str | None = None
 
 
 class MessageAcceptedResponse(WireModel):

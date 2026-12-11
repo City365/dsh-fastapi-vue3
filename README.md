@@ -63,6 +63,18 @@ C:\Users\Mr.luo\AppData\Local\Programs\Python\Python311\python.exe -m uvicorn ds
 - 有 `DEEPSEEK_API_KEY` 时用真实 DeepSeek 接口；没有时自动切到 **mock 适配器**（离线可跑通整条链路）。
 - 会话落盘在 `~/.dsh-py/sessions/<id>/session.v4.jsonl`。
 
+### Windows Standard 工具装配
+
+FastAPI 启动时由 `build_state()` 读取 `backend/dsh/preset/windows-standard.toml`，并通过已有加载器装配宿主插件。创建会话时指定 `agentPreset: "standard"`，该会话的工具视图按 DSH 0.2.2-rc.5 的名称顺序组装。Windows Standard 暴露 `pwsh`，屏蔽 `bash` 和 `apply_patch`。工作区及审批策略继续用于该会话的工具执行。后续装卸宿主工具插件会反映到下一次请求。
+
+`pwsh` 的每次调用使用独立 PowerShell 进程，接受 `timeoutMs`。当前的超时执行器不提供 DSH 的 PowerShell 后台任务提升行为。
+
+Standard 的请求上下文按用户正文、工作目录与权限快照、可用技能目录、采样时间排列。已提交的上下文随历史回放，工作目录和技能变化时才追加新快照，采样时间沿用原版十分钟刷新窗口。技能从项目 `.dsh/skills` 和 `.agents/skills`、`DSH_FASTAPI_STANDARD_SKILL_DIRS` 配置的插件根、服务 home 和共享 Agents home 扫描，Windows 使用分号分隔多个插件根。时间优先采用本轮的唯一浏览器时区，缺省时用宿主时区或 `DSH_FASTAPI_STANDARD_TIME_ZONE`。
+
+运行快照还会读取会话的实际审批策略、代理身份及当前后端的代码位置。同源托管 Vue 时，Web 地址取 ASGI 监听地址。反向代理和前后端独立部署可用 `DSH_FASTAPI_PUBLIC_URL` 声明用户访问的 Web 地址。该地址不含凭据、查询参数或片段。
+
+Windows Standard 的系统提示词按原版段落顺序组装。模型名取当前路由，工具指南依据本次可见目录，计划与团队规则依据会话状态，Web 说明依据实际 GUI。工作目录、权限、技能和采样时间继续由运行上下文记录。
+
 ### 前端
 
 ```powershell

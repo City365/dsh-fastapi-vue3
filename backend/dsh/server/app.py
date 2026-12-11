@@ -22,6 +22,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from dsh import __version__ as server_version
 from dsh.contracts import HarnessError
@@ -169,6 +170,19 @@ def frontend_dist() -> Path | None:
     return candidate if (candidate / "index.html").is_file() else None
 
 
+class _RecordWebListener:
+    """Record the socket origin of the mounted GUI as seen by ASGI."""
+
+    def __init__(self, app: ASGIApp, state: AppState) -> None:
+        self.app = app
+        self.state = state
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            self.state.record_web_listener(scope.get("server"), scope.get("scheme", "http"))
+        await self.app(scope, receive, send)
+
+
 def _mount_spa(app: FastAPI, dist: Path) -> None:
     """Serve the built SPA with history-mode fallback to ``index.html``.
 
@@ -248,6 +262,7 @@ def create_app(state: AppState, *, auth_token: str | None = None) -> FastAPI:
 
     dist = frontend_dist()
     if dist is not None:
+        app.add_middleware(_RecordWebListener, state=state)
         _mount_spa(app, dist)
     else:
         logger.info("no built frontend at frontend/dist; serving API only")

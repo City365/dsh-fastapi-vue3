@@ -9,7 +9,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import json
+import os
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal, Sequence
 
@@ -208,14 +210,21 @@ class SkillLoader:
     def __init__(self, home: Path | None = None) -> None:
         self._home = Path(home) if home is not None else None
 
-    def _scan_dir(self, root: Path, source: SkillSource) -> list[SkillDocument]:
+    def _scan_dir(
+        self, root: Path, source: SkillSource, *, standard: bool = False,
+    ) -> list[SkillDocument]:
         if not root.is_dir():
             return []
         docs: list[SkillDocument] = []
         for entry in sorted(root.iterdir(), key=lambda p: p.name.lower()):
-            if not entry.is_dir():
+            if entry.is_dir():
+                if standard and entry.name == ".system":
+                    continue
+                skill_file = entry / "SKILL.md"
+            elif standard and entry.suffix == ".md":
+                skill_file = entry
+            else:
                 continue
-            skill_file = entry / "SKILL.md"
             if not skill_file.is_file():
                 continue
             try:
@@ -225,6 +234,11 @@ class SkillLoader:
             frontmatter, body = parse_skill_markdown(raw)
             name = str(frontmatter.get("name") or entry.name).strip()
             description = str(frontmatter.get("description") or "").strip()
+            if standard and (
+                not frontmatter.get("name") or not description
+                or re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name) is None
+            ):
+                continue
             docs.append(
                 SkillDocument(
                     name=name,
@@ -276,6 +290,40 @@ class SkillLoader:
             if key.lower() == target.lower():
                 return doc
         raise HarnessError(f'skill "{target}" not found', "SKILL_NOT_FOUND")
+
+
+class StandardSkillLoader(SkillLoader):
+    """Discover the preset's project, plugin and user skills in precedence order."""
+
+    def __init__(self, home: Path) -> None:
+        super().__init__(home)
+        shared_home = os.environ.get("DSH_AGENTS_HOME")
+        self._shared_skills = (Path(shared_home) if shared_home else Path.home() / ".agents") / "skills"
+        raw = os.environ.get("DSH_FASTAPI_STANDARD_SKILL_DIRS", "")
+        self._plugin_skills = [Path(path).expanduser().resolve() for path in raw.split(os.pathsep) if path]
+
+    def _discover_documents(
+        self, cwd: str | Path | None = None, *, allowed: Callable[[Path], bool] | None = None,
+    ) -> dict[str, SkillDocument]:
+        if allowed is not None:
+            return super()._discover_documents(cwd, allowed=allowed)
+        roots: list[tuple[Path, SkillSource]] = []
+        if cwd is not None:
+            directory = Path(cwd).resolve()
+            project = next(
+                (parent for parent in (directory, *directory.parents) if (parent / ".git").exists()),
+                directory,
+            )
+            roots.extend((project / name / "skills", "workspace") for name in (".dsh", ".agents"))
+        roots.extend((path, "home") for path in self._plugin_skills)
+        if self._home is not None:
+            roots.append((self._home / "skills", "home"))
+        roots.append((self._shared_skills, "home"))
+        discovered: dict[str, SkillDocument] = {}
+        for root, source in roots:
+            for doc in self._scan_dir(root, source, standard=True):
+                discovered.setdefault(doc.name, doc)
+        return discovered
 
 
 class SkillTool(ToolDefinition):

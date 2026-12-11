@@ -47,6 +47,8 @@ from dsh.core.fork import completed_turn_prefix, fork_session as _fork_session
 from dsh.core.repair import repair_open_turn
 from dsh.core.session import Session, SessionStore
 from dsh.core.system_prompt import SECTION_ORDERS, PromptSection, SystemPromptAssembler
+from dsh.context.windows_standard import WindowsStandardContext
+from dsh.context.windows_standard_prompt import WindowsStandardPromptAssembler
 from dsh.credentials import CredentialStore
 from dsh.goal import GoalStore, UpdateGoalTool
 from dsh.guard import RepeatToolReminder
@@ -59,6 +61,7 @@ from dsh.llm.runtime import LlmRuntime
 from dsh.mcp import McpManager
 from dsh.plan import EnterPlanModeTool, ExitPlanModeTool, PlanManager
 from dsh.preset import AgentPreset, PresetRegistry
+from dsh.preset.standard import load_windows_standard_tools
 from dsh.runtime import Context
 from dsh.sandbox import PermissionManager, SandboxExecutionPolicy, render_policy_context
 from dsh.schedule import ScheduleDeliveryReceipt, ScheduleManager, ScheduleRecord, ScheduleTaskTool
@@ -593,6 +596,12 @@ class AppState:
         self.schedules: ScheduleManager = ScheduleManager(home)
         self.skills: SkillLoader = SkillLoader(home)
         self.presets: PresetRegistry = PresetRegistry()
+        self.windows_standard_tools = load_windows_standard_tools(registry)
+        self._windows_standard_context = None
+        if self.windows_standard_tools is not None:
+            self._windows_standard_context = WindowsStandardContext(home, self.projections)
+            self.windows_standard_tools.register(SkillTool(self._windows_standard_context.skills))
+            self.windows_standard_tools.register(LoadSkillTool(self._windows_standard_context.skills))
         self.mcp: McpManager = McpManager(home, attachment_store=self.attachments)
         self._agents: dict[str, Any] = {}
         self._sessions: dict[str, Session] = {}
@@ -728,11 +737,32 @@ class AppState:
         except HarnessError:
             return None
 
+    def record_web_listener(self, server: tuple[str, int] | None, scheme: str) -> None:
+        """Publish the live address of the mounted Web GUI to the Standard context."""
+        if self._windows_standard_context is not None:
+            self._windows_standard_context.record_web_listener(server, scheme)
+
+    def uses_windows_standard_context(self, session: Session) -> bool:
+        """Return whether this session uses the Windows Standard request contributors."""
+        preset = self._session_preset(session)
+        employee_scope = getattr(self, "_is_employee_directory", None)
+        return (
+            self._windows_standard_context is not None
+            and preset is not None and preset.id == "standard"
+            and not (employee_scope is not None and employee_scope(session))
+        )
+
     def _is_tool_allowed_by_preset(self, session: Session, tool_name: str) -> tuple[bool, str | None]:
         """Check whether ``tool_name`` is permitted by ``session``'s active agent preset."""
         preset = self._session_preset(session)
         if preset is None:
             return True, None
+        if (
+            preset.id == "standard"
+            and self.windows_standard_tools is not None
+            and tool_name in self.windows_standard_tools.excluded
+        ):
+            return False, f'Tool "{tool_name}" is not available under Windows Standard.'
         if preset.allowedTools is not None and tool_name not in preset.allowedTools:
             return (
                 False,
@@ -758,6 +788,16 @@ class AppState:
         """Build a session-scoped :class:`SystemPromptAssembler` honoring its preset."""
         preset = self._session_preset(session)
         workdir = session.header.cwd or self.settings.cwd or str(Path.cwd())
+        standard_context = self._windows_standard_context
+        if standard_context is not None and self.uses_windows_standard_context(session):
+            return WindowsStandardPromptAssembler(
+                cwd=workdir,
+                sections=tuple(extra_sections),
+                include_environment=False,
+                host_sections=lambda: self.prompt.sections,
+                policy_sections=lambda: self._windows_standard_policy_sections(session),
+                has_web_surface=standard_context.has_web_surface,
+            )
         if preset is None:
             extras = list(extra_sections)
             if not extras:
@@ -820,8 +860,26 @@ class AppState:
             filtered.append(entry)
         return filtered
 
+    def _windows_standard_policy_sections(self, session: Session) -> list[PromptSection]:
+        """Render the active policy plugins into the Standard system prompt order."""
+        sections: list[PromptSection] = []
+        plan = self.plan_manager.get_state(session.id)
+        if plan.get("active"):
+            path = plan.get("planPath") or "plan.md"
+            sections.append(PromptSection(
+                "plan:policy", 500,
+                "You are in plan mode. Stay in plan mode until the user approves your plan through exit_plan_mode "
+                "or switches the session mode. Explore first using read-only tools. "
+                f"Only edits to the current plan file ({path}) are permitted before approval.",
+            ))
+        if self.team.is_mode_enabled(session.id):
+            sections.append(PromptSection("agent-team:policy", 600, TEAM_COORDINATION_PROMPT))
+        return sections
+
     def _session_dynamic_prompt_sections(self, session: Session) -> list[str]:
         """Inject active permission policy, plan-mode status, and team collaboration guidance."""
+        if self.uses_windows_standard_context(session):
+            return []
         sections: list[str] = []
         preset = self._session_preset(session)
         if preset is None or preset.includeRuntimeContext:
@@ -853,6 +911,8 @@ class AppState:
 
     def _pre_step_messages(self, session: Session, claimed_messages: list[Any]) -> list[Any]:
         """Inject durable ``skill-catalog`` updates and ``/<skill>`` instructions before a step."""
+        if self.uses_windows_standard_context(session):
+            return []
         tool_visible = (
             self.registry.resolve("skill") is not None
             and self._is_tool_allowed_by_preset(session, "skill")[0]
@@ -1548,11 +1608,20 @@ class AppState:
             return None
 
     def _build_preset_tool_scope(self, session: Session) -> tuple[ToolRegistry, ToolPipeline] | None:
-        """Build an isolated tool registry and pipeline for presets with a persistent shell."""
+        """Select the tool registry and execution pipeline for a scoped preset."""
         preset = self._session_preset(session)
-        if preset is None or not preset.persistentShell:
+        if preset is None:
             return None
         workdir = session.header.cwd or self.settings.cwd or str(Path.cwd())
+        if preset.id == "standard" and self.windows_standard_tools is not None:
+            return self.windows_standard_tools, ToolPipeline(
+                self.windows_standard_tools,
+                cwd=workdir,
+                policy_gate=self._enforce_tool_policy,
+                spill_store=self.spill,
+            )
+        if not preset.persistentShell:
+            return None
         scoped_registry = ToolRegistry()
         persistent_tool = PersistentShellTool(self.persistent_shells)
         scoped_registry.register(persistent_tool)
@@ -1587,6 +1656,12 @@ class AppState:
         """
         factory = self.loop.create_agent
         effective_prompt = prompt
+        if self.uses_windows_standard_context(session):
+            child_sections = (
+                section for section in (prompt.sections if prompt is not None else ())
+                if section.name in ("subagent:delegation", "subagent:role")
+            )
+            effective_prompt = self._build_session_prompt_assembler(session, child_sections)
         if effective_prompt is None and self._session_preset(session) is not None:
             effective_prompt = self._build_session_prompt_assembler(session)
         scoped_tools = self._build_preset_tool_scope(session)
@@ -1609,6 +1684,28 @@ class AppState:
                 agent = factory(session, model=call_config)
             except TypeError:
                 agent = factory(session)
+        context = self._windows_standard_context
+        if context is not None and self.uses_windows_standard_context(session):
+            def prepare_context(turn: int, step: int, claimed: Any, first_attempt: bool) -> list[Any]:
+                policy = render_policy_context(
+                    self.permissions.get_preset(session.id, session=session),
+                    session.header.cwd,
+                    self.permissions.get_additional_writable_roots(session.id),
+                )
+                parent_agent = self._agents.get(session.header.parentSession or "")
+                return context.messages(
+                    session,
+                    turn,
+                    step,
+                    claimed,
+                    policy=policy,
+                    approval_policy=self.permissions.get_approval_policy(session.id, session=session),
+                    parent=parent_agent.session if parent_agent is not None else None,
+                    tool_names={schema.name for schema in agent._effective_schemas()},
+                    first_attempt=first_attempt,
+                )
+
+            agent.request_context_provider = prepare_context
         wake_binder = getattr(agent, "set_wake_callback", None)
         if callable(wake_binder):
             wake_binder(lambda sid=session.id, ag=agent: self.start_turn(sid, ag))
@@ -2745,12 +2842,16 @@ class AppState:
             self.compaction.auto_enabled = cfg.agentLoop.autoCompact
 
         # 4. Terminal / shell command timeout and per-stream byte output ceiling
-        bash_tool = self.registry.resolve("bash")
-        if bash_tool is not None and callable(getattr(bash_tool, "configure", None)):
-            bash_tool.configure(
-                default_timeout_ms=cfg.terminal.timeoutMs,
-                max_output_bytes=cfg.terminal.maxOutputBytes,
-            )
+        standard_tools = self.windows_standard_tools
+        for tool in (
+            self.registry.resolve("bash"),
+            standard_tools.resolve("pwsh") if standard_tools is not None else None,
+        ):
+            if tool is not None and callable(getattr(tool, "configure", None)):
+                tool.configure(
+                    default_timeout_ms=cfg.terminal.timeoutMs,
+                    max_output_bytes=cfg.terminal.maxOutputBytes,
+                )
 
 
 def _is_index(value: Any) -> bool:

@@ -14,6 +14,7 @@ dependencies = [
     "httpx>=0.27",
     "python-multipart>=0.0.9",
     "zstandard>=0.23",
+    "tzlocal>=5",
 ]
 
 [project.optional-dependencies]
@@ -21,6 +22,9 @@ dev = ["pytest>=8", "pytest-asyncio>=0.23", "anyio>=4"]
 
 [tool.setuptools.packages.find]
 include = ["dsh*"]
+
+[tool.setuptools.package-data]
+"dsh.preset" = ["windows-standard.toml"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
