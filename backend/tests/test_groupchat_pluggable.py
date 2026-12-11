@@ -266,3 +266,34 @@ def test_groupchat_approval_gate_and_rooms_survive_restart(tmp_path: Path) -> No
         assert new_id not in {message["id"] for message in before["messages"]}
         assert room(client)["requirements"][0]["status"] == "approved"
         assert asyncio.run(verdict("pwsh")) == "allowed"
+
+
+def test_uninstall_and_restart_leave_core_chat_operational(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / "host"
+    monkeypatch.setenv("DSH_PERSONALITY_EMPLOYEES_DIR", str(tmp_path / "missing-employee-catalog"))
+
+    with TestClient(create_app(build_state(home))) as client:
+        client.post("/api/plugins/install", json={"path": str(PLUGIN_SRC)}).raise_for_status()
+        assert client.get("/api/plugins/dsh-groupchat/state").status_code == 200
+        client.delete("/api/plugins/dsh-groupchat").raise_for_status()
+        assert client.get("/api/plugins/dsh-groupchat/state").status_code == 404
+
+    # Leftover plugin data must not be read when the core host starts alone.
+    bindings = home / "storages" / "groupchat_employees.json"
+    bindings.parent.mkdir(parents=True, exist_ok=True)
+    bindings.write_text("corrupt fixture", encoding="utf-8")
+
+    state = build_state(home)
+    with TestClient(create_app(state)) as client:
+        assert client.get("/api/health").status_code == 200
+        assert client.get("/api/plugins/dsh-groupchat/state").status_code == 404
+        assert all(state.registry.resolve(name) is None for name in GROUPCHAT_TOOLS)
+        result = client.post("/api/sessions", json={"provider": "mock", "model": "mock-echo"})
+        result.raise_for_status()
+        sid = result.json()["session"]["header"]["id"]
+        result = client.post(f"/api/sessions/{sid}/messages", json={"text": "core remains available"})
+        assert result.status_code == 202
+        client.portal.call(state.wait_idle, sid)
+        events = client.get(f"/api/sessions/{sid}").json()["events"]
+        assert any(e["type"] == "assistant/message" for e in events)
+        assert [e["data"]["reason"]["kind"] for e in events if e["type"] == "turn/end"] == ["completed"]
