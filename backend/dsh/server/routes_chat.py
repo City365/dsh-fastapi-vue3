@@ -70,7 +70,7 @@ async def post_message(
     attachment_ids = [aid for aid in body.attachments if isinstance(aid, str) and aid.strip()]
     if not text.strip() and not attachment_ids:
         raise HarnessError(BLANK_MESSAGE_MESSAGE, "INVALID_MESSAGE")
-    state.session(session_id)
+    session = state.session(session_id)
     blocks: list[Any] = []
     if text.strip():
         blocks.append(TextBlock(text=text))

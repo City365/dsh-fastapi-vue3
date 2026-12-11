@@ -581,3 +581,15 @@ def test_stream_rejects_unknown_session(harness: Harness) -> None:
     assert frame["type"] == "error"
     assert frame["error"]["code"] == "SESSION_NOT_FOUND"
     assert frame["error"]["message"]
+
+
+def test_standard_browser_prompt_admits_client_time_zone(harness: Harness) -> None:
+    session_id = create_session(harness, agentPreset="standard")["header"]["id"]
+    endpoint = f"/api/sessions/{session_id}/messages"
+    response = harness.client.post(endpoint, json={"text": "browser prompt", "clientTimeZone": "UTC"})
+    assert response.status_code == 202, response.text
+    snapshot = wait_until_idle(harness, session_id)
+    user_message = next(event["data"] for event in snapshot["events"] if event["type"] == "user/message")
+    assert user_message["content"][0]["text"] == "browser prompt"
+    if sys.platform == "win32":
+        assert user_message["source"]["clientTimeZone"] == "UTC"
