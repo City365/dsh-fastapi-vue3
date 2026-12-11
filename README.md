@@ -69,6 +69,8 @@ FastAPI 启动时由 `build_state()` 读取 `backend/dsh/preset/windows-standard
 
 `pwsh` 的每次调用使用独立 PowerShell 进程，接受 `timeoutMs`。当前的超时执行器不提供 DSH 的 PowerShell 后台任务提升行为。
 
+Standard 的请求上下文按用户正文、工作目录与权限快照、可用技能目录、采样时间排列。已提交的上下文随历史回放，工作目录和技能变化时才追加新快照，采样时间沿用原版十分钟刷新窗口。技能从项目 `.dsh/skills` 和 `.agents/skills`、`DSH_FASTAPI_STANDARD_SKILL_DIRS` 配置的插件根、服务 home 和共享 Agents home 扫描，Windows 使用分号分隔多个插件根。时间优先采用本轮的唯一浏览器时区，缺省时用宿主时区或 `DSH_FASTAPI_STANDARD_TIME_ZONE`。
+
 ### 前端
 
 ```powershell

@@ -47,6 +47,7 @@ from dsh.core.fork import completed_turn_prefix, fork_session as _fork_session
 from dsh.core.repair import repair_open_turn
 from dsh.core.session import Session, SessionStore
 from dsh.core.system_prompt import SECTION_ORDERS, PromptSection, SystemPromptAssembler
+from dsh.context.windows_standard import WindowsStandardContext
 from dsh.credentials import CredentialStore
 from dsh.goal import GoalStore, UpdateGoalTool
 from dsh.guard import RepeatToolReminder
@@ -595,6 +596,11 @@ class AppState:
         self.skills: SkillLoader = SkillLoader(home)
         self.presets: PresetRegistry = PresetRegistry()
         self.windows_standard_tools = load_windows_standard_tools(registry)
+        self._windows_standard_context = None
+        if self.windows_standard_tools is not None:
+            self._windows_standard_context = WindowsStandardContext(home, self.projections)
+            self.windows_standard_tools.register(SkillTool(self._windows_standard_context.skills))
+            self.windows_standard_tools.register(LoadSkillTool(self._windows_standard_context.skills))
         self.mcp: McpManager = McpManager(home, attachment_store=self.attachments)
         self._agents: dict[str, Any] = {}
         self._sessions: dict[str, Session] = {}
@@ -730,6 +736,16 @@ class AppState:
         except HarnessError:
             return None
 
+    def uses_windows_standard_context(self, session: Session) -> bool:
+        """Return whether this session uses the Windows Standard request contributors."""
+        preset = self._session_preset(session)
+        employee_scope = getattr(self, "_is_employee_directory", None)
+        return (
+            self._windows_standard_context is not None
+            and preset is not None and preset.id == "standard"
+            and not (employee_scope is not None and employee_scope(session))
+        )
+
     def _is_tool_allowed_by_preset(self, session: Session, tool_name: str) -> tuple[bool, str | None]:
         """Check whether ``tool_name`` is permitted by ``session``'s active agent preset."""
         preset = self._session_preset(session)
@@ -832,7 +848,7 @@ class AppState:
         """Inject active permission policy, plan-mode status, and team collaboration guidance."""
         sections: list[str] = []
         preset = self._session_preset(session)
-        if preset is None or preset.includeRuntimeContext:
+        if (preset is None or preset.includeRuntimeContext) and not self.uses_windows_standard_context(session):
             perm_preset = self.permissions.get_preset(session.id, session=session)
             sections.append(
                 render_policy_context(
@@ -861,6 +877,8 @@ class AppState:
 
     def _pre_step_messages(self, session: Session, claimed_messages: list[Any]) -> list[Any]:
         """Inject durable ``skill-catalog`` updates and ``/<skill>`` instructions before a step."""
+        if self.uses_windows_standard_context(session):
+            return []
         tool_visible = (
             self.registry.resolve("skill") is not None
             and self._is_tool_allowed_by_preset(session, "skill")[0]
@@ -1624,6 +1642,25 @@ class AppState:
                 agent = factory(session, model=call_config)
             except TypeError:
                 agent = factory(session)
+        context = self._windows_standard_context
+        if context is not None and self.uses_windows_standard_context(session):
+            def prepare_context(turn: int, step: int, claimed: Any, first_attempt: bool) -> list[Any]:
+                policy = render_policy_context(
+                    self.permissions.get_preset(session.id, session=session),
+                    session.header.cwd,
+                    self.permissions.get_additional_writable_roots(session.id),
+                )
+                return context.messages(
+                    session,
+                    turn,
+                    step,
+                    claimed,
+                    policy=policy,
+                    tool_visible=any(schema.name == "skill" for schema in agent._effective_schemas()),
+                    first_attempt=first_attempt,
+                )
+
+            agent.request_context_provider = prepare_context
         wake_binder = getattr(agent, "set_wake_callback", None)
         if callable(wake_binder):
             wake_binder(lambda sid=session.id, ag=agent: self.start_turn(sid, ag))

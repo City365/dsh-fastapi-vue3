@@ -211,6 +211,21 @@ class SubagentSettledMessageSource(_SourceBase):
     stopReason: str | None = None
 
 
+class ContextSection(_Open):
+    """Named contribution committed into a runtime or clock snapshot."""
+
+    name: str
+    text: str
+
+
+class ContextSnapshotSource(_SourceBase):
+    """Durable attribution for a runtime or clock snapshot."""
+
+    kind: Literal["runtime-context", "time-context"]
+    form: Literal["snapshot"] = "snapshot"
+    sections: list[ContextSection] = Field(default_factory=list)
+
+
 class SkillCatalogSource(_SourceBase):
     """Durable attribution for one published session skill catalog.
 
@@ -248,6 +263,7 @@ MessageSource = Annotated[
         CompactCheckpointSource,
         AgentMessageSource,
         SubagentSettledMessageSource,
+        ContextSnapshotSource,
         SkillCatalogSource,
         SkillInvocationSource,
         ScheduleSource,

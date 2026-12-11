@@ -210,7 +210,9 @@ export async function postMessage(
   mode: 'next-turn' | 'next-step' = 'next-turn',
   attachments?: string[],
 ): Promise<{ accepted: boolean; turn: number }> {
-  const body: { text: string; mode: 'next-turn' | 'next-step'; attachments?: string[] } = { text, mode }
+  const body: { text: string; mode: 'next-turn' | 'next-step'; attachments?: string[]; clientTimeZone?: string } = { text, mode }
+  const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone
+  if (timeZone) body.clientTimeZone = timeZone
   if (attachments && attachments.length > 0) body.attachments = attachments
   return request<{ accepted: boolean; turn: number }>(
     `/sessions/${encodeURIComponent(sessionId)}/messages`,

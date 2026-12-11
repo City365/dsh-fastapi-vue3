@@ -278,6 +278,9 @@ class Agent:
         self._tool_filter = tool_filter
         self._dynamic_prompt_provider = dynamic_prompt_provider
         self._pre_step_provider = pre_step_provider
+        self.request_context_provider: Callable[
+            [int, int, Sequence[UserMessage], bool], Sequence[UserMessage]
+        ] | None = None
         self._turn_stopping_hooks: list[Callable[..., Any]] = list(turn_stopping_hooks or ())
         self._status = AgentStatus.idle
         self._sinks: list[Callable[[dict[str, Any]], None]] = []
@@ -696,10 +699,16 @@ class Agent:
                         ) from error
                     raise
             self._write_system_message(turn, step, schemas)
+            context_messages = (
+                self.request_context_provider(turn, step, step_messages if first_attempt else (), first_attempt)
+                if self.request_context_provider is not None else ()
+            )
             if first_attempt:
                 for message in step_messages:
                     self.session.append("user/message", message, surface_op="append")
                 first_attempt = False
+            for message in context_messages:
+                self.session.append("user/message", message, surface_op="append")
             self._write_request_header(turn, step, schemas)
             self._check_aborted()
             try:

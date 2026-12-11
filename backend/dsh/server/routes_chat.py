@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Request
 
@@ -32,6 +33,8 @@ from dsh.contracts import (
     TextBlock,
     create_user_message,
 )
+
+from dsh.contracts.messages import UserSource
 
 from . import schemas
 from .routes_sessions import state_of
@@ -103,7 +106,17 @@ async def post_message(
             )
     if not blocks:
         raise HarnessError(BLANK_MESSAGE_MESSAGE, "INVALID_MESSAGE")
-    message = create_user_message(blocks)
+    source = None
+    if body.clientTimeZone is not None and state.uses_windows_standard_context(session):
+        zone = body.clientTimeZone
+        try:
+            if zone != "UTC" and ("/" not in zone or zone != zone.strip()):
+                raise ValueError(zone)
+            ZoneInfo(zone)
+        except (ValueError, ZoneInfoNotFoundError) as error:
+            raise HarnessError("clientTimeZone must be UTC or a supported IANA zone", "INVALID_REQUEST") from error
+        source = UserSource(clientTimeZone=zone)
+    message = create_user_message(blocks, source=source)
     turn = state.enqueue(session_id, message, mode=body.mode)
     logger.debug("queued prompt for session %s in turn %s", session_id, turn)
     return schemas.MessageAcceptedResponse(accepted=True, turn=turn)
