@@ -390,7 +390,9 @@ async def test_text_turn_writes_the_documented_sequence() -> None:
     await agent.run()
 
     assert _types(agent.session) == [
+        "agent/inbox/spliced",
         "turn/start",
+        "agent/inbox/spliced",
         "step/start",
         "system/message",
         "user/message",
@@ -452,7 +454,9 @@ async def test_tool_step_runs_another_step_with_cited_results() -> None:
 
     types = _types(agent.session)
     assert types == [
+        "agent/inbox/spliced",
         "turn/start",
+        "agent/inbox/spliced",
         "step/start",
         "system/message",
         "user/message",
@@ -625,7 +629,7 @@ async def test_compaction_hooks_run_at_their_boundaries() -> None:
     await agent.run()
 
     assert hooks.calls == [
-        ("before_step", "turn/start"),
+        ("before_step", "agent/inbox/spliced"),
         ("note_success", "assistant/message"),
         ("note_idle", "turn/end"),
     ]
@@ -692,6 +696,39 @@ async def test_jsonl_store_persists_a_whole_turn(tmp_path: Path) -> None:
     assert lines[0]["type"] == "session"
     assert lines[0]["version"] == 4
     assert lines[0]["id"] == session.id
-    assert len(lines) == 1 + len(session.events) == 10
+    assert len(lines) == 1 + len(session.events) == 12
     assert '"assistant/message"' in exported
     store.close()
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+async def test_reopen_preserves_queued_message_until_wake(tmp_path: Path, stopped: bool) -> None:
+    def open_loop(store: JsonlSessionStore) -> AgentLoop:
+        return AgentLoop(store=store, llm=FakeLlm([text_script("second"), text_script("wake")]),
+                         tools=FakeRegistry(), pipeline=FakePipeline(),
+                         prompt=SystemPromptAssembler(cwd=str(tmp_path)), config=LoopConfig())
+
+    path = tmp_path / "sessions"
+    store = JsonlSessionStore(path)
+    session = store.create(cwd=str(tmp_path))
+    agent = open_loop(store).create_agent(session)
+    session.append("turn/start", {"turn": 1})
+    queued = create_user_message([TextBlock(text="queued")])
+    agent.enqueue(queued)
+    if stopped:
+        session.append("turn/end", {"turn": 1, "reason": {"kind": "aborted", "reason": {"kind": "user"}}})
+    store.close()
+
+    reopened = JsonlSessionStore(path)
+    restored = open_loop(reopened).agent_for(session.id)
+    assert restored.inbox.next_turn == [queued]
+    assert restored.session.last_event_of("turn/end").data.reason.kind == ("aborted" if stopped else "interrupted")
+    wake = create_user_message([TextBlock(text="wake")])
+    restored.enqueue(wake)
+    await restored.run()
+    assert [e.data.id for e in restored.session.events if e.type == "user/message"] == [queued.id, wake.id]
+    reopened.close()
+
+    again = JsonlSessionStore(path)
+    assert open_loop(again).agent_for(session.id).inbox.next_turn == []
+    again.close()

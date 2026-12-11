@@ -93,3 +93,40 @@ def test_17_fork_preserves_original_event_timestamps_and_end_seed_time(tmp_path:
     assert end_seed.type == "session/end-seed"
     assert end_seed.time == times[-1]
     store.close()
+
+
+def test_side_fork_api_uses_exact_cut_and_persists_origin(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+    from dsh.server.app import create_app
+    from dsh.server.state import build_state
+
+    state = build_state(tmp_path)
+    src = state.store.create(cwd=str(tmp_path))
+    src.append("turn/start", TurnStartData(turn=1), time=41)
+    src.append("user/message", create_user_message([TextBlock(text="after cut")]), time=42)
+    src.append("turn/end", TurnEndData(turn=1, reason=CompletedTurnEnd()), time=43)
+    delegated = state.store.create(cwd=str(tmp_path), header_meta={"origin": "subagent"})
+    delegated.append("turn/start", TurnStartData(turn=1))
+    path = f"/api/sessions/{src.id}/fork"
+    with TestClient(create_app(state)) as client:
+        for invalid in ({"atSeq": False}, {"atSeq": -1}, {"atSeq": 3},
+                        {"atSeq": 0, "upToTurn": 1}, {"origin": "subagent"}):
+            assert 400 <= client.post(path, json=invalid).status_code < 500
+        rejected = client.post(f"/api/sessions/{delegated.id}/fork", json={"origin": "side", "atSeq": 0})
+        assert rejected.status_code == 400
+        before = client.post(path, json={"atSeq": 0, "origin": "side"})
+        before.raise_for_status()
+        child = before.json()["session"]
+        assert [row["type"] for row in child["events"]] == ["turn/start", "session/end-seed", "turn/end"]
+        assert [row["time"] for row in child["events"]] == [41, 41, 41]
+        assert child["events"][-1]["data"]["reason"]["kind"] == "forked"
+        assert child["header"]["parentSession"] == src.id
+        ordinary = client.post(path, json={"upToSeq": 1}).json()["session"]
+        assert ordinary["events"][2]["type"] == "session/end-seed"
+        assert ordinary["header"].get("parentSession") is None
+    reopened = JsonlSessionStore(tmp_path / "sessions")
+    try:
+        restored = reopened.get(child["header"]["id"])
+        assert (restored.header.origin, restored.header.parentSession) == ("side", src.id)
+    finally:
+        reopened.close()

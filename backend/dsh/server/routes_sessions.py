@@ -185,7 +185,8 @@ async def fork_session_route(
     forked = state.fork_session(
         session_id,
         up_to_turn=body.upToTurn,
-        up_to_seq=body.upToSeq,
+        up_to_seq=body.atSeq if body.atSeq is not None else body.upToSeq,
+        origin=body.origin,
         title=body.title,
     )
     return schemas.SessionResponse(session=_snapshot(state.snapshot(forked.id)))

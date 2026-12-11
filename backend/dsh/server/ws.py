@@ -92,6 +92,8 @@ def _on_agent_frame(outbound: asyncio.Queue[dict[str, Any] | None], frame: dict[
                 },
             },
         )
+    elif frame_type == "agent/queue":
+        _queue(outbound, {"type": "queue", "messages": dump_any(frame["messages"])})
     elif frame_type == "agent/assistant-stream":
         payload = frame.get("frame")
         if isinstance(payload, dict):
@@ -213,18 +215,21 @@ async def session_stream(websocket: WebSocket, session_id: str) -> None:
         return
 
     outbound: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(maxsize=STREAM_QUEUE_LIMIT)
-    _queue(outbound, {"type": "snapshot", "payload": state.snapshot(session_id)})
-    unsubscribe_events = session.subscribe(
-        lambda event: _queue(outbound, {"type": "event", "event": dump_any(event)})
-    )
     unsubscribe_agent = None
     try:
         agent = state.agent_for(session_id)
     except HarnessError as error:
         await _reject(websocket, error.code, error.message, 4404)
-        with contextlib.suppress(Exception):
-            unsubscribe_events()
         return
+    snapshot = {"type": "snapshot", "payload": state.snapshot(session_id)}
+    unsubscribe_events = session.subscribe(
+        lambda event: _queue(outbound, {"type": "event", "event": dump_any(event)})
+    )
+    prefix = getattr(agent, "active_stream_frames", None)
+    if callable(prefix):
+        snapshot["streamPrefix"] = prefix()
+    snapshot["queuedMessages"] = dump_any(getattr(getattr(agent, "inbox", None), "next_turn", []))
+    _queue(outbound, snapshot)
     subscribe = getattr(agent, "subscribe", None)
     if callable(subscribe):
         unsubscribe_agent = subscribe(lambda frame: _on_agent_frame(outbound, frame))

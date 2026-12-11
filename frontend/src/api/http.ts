@@ -171,7 +171,7 @@ export async function updateSessionModel(
 /** Fork one session at an optional turn or sequence boundary. */
 export async function forkSession(
   sessionId: string,
-  body: { upToTurn?: number; upToSeq?: number; title?: string } = {},
+  body: { atSeq?: number; upToTurn?: number; upToSeq?: number; origin?: 'side'; title?: string } = {},
 ): Promise<Snapshot> {
   const response = await request<{ session: Snapshot }>(
     `/sessions/${encodeURIComponent(sessionId)}/fork`,

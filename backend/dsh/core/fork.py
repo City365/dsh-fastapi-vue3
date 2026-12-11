@@ -5,8 +5,7 @@
 
 1. Resolves the fork boundary from ``up_to_turn``, ``up_to_seq``, or the full
    source log.
-2. Creates a new stored session whose header records
-   ``parentSession = source_session.id`` and ``isSeeded = True``.
+2. Marks the new session as seeded. Only side conversations link to their source.
 3. Copies the inclusive event prefix preserving surface operations and
    ``sourceEventSeqs`` / ``ignorable`` markers.
 4. Appends ``session/end-seed`` with ``EndSeedData(inherited=True)`` to mark
@@ -153,6 +152,7 @@ def fork_session(
     *,
     up_to_turn: int | None = None,
     up_to_seq: int | None = None,
+    origin: str | None = None,
     title: str | None = None,
 ) -> Session:
     """Fork ``source_session`` into a new persisted session in ``store``.
@@ -166,16 +166,17 @@ def fork_session(
     :returns: the newly created and persisted forked :class:`Session`.
     :raises ValueError: when ``up_to_turn`` / ``up_to_seq`` is invalid.
     """
+    if origin not in (None, "side"):
+        raise ValueError('fork origin must be "side" when specified')
+    if origin == "side" and source_session.header.origin == "subagent":
+        raise ValueError("a subagent session cannot be the source of a side conversation")
     source_events = source_session.events
     boundary = resolve_fork_boundary(source_events, up_to_turn=up_to_turn, up_to_seq=up_to_seq)
     prefix = source_events[: boundary + 1] if boundary >= 0 else []
 
-    header_meta: dict[str, Any] = {
-        "parentSession": source_session.id,
-        "isSeeded": True,
-    }
-    if source_session.header.delegationDepth is not None:
-        header_meta["delegationDepth"] = source_session.header.delegationDepth
+    header_meta: dict[str, Any] = {"isSeeded": True}
+    if origin == "side":
+        header_meta.update(origin="side", parentSession=source_session.id)
     if source_session.header.agentPreset is not None:
         header_meta["agentPreset"] = source_session.header.agentPreset
 
@@ -220,6 +221,7 @@ def fork_session(
             closer.type,
             closer.data,
             source_event_seqs=closer.source_event_seqs,
+            time=end_seed_time,
         )
 
     return forked

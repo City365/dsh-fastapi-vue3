@@ -386,15 +386,13 @@ async def test_python_v4_log_passes_official_dsh_rc5_validator_unmodified(tmp_pa
     agent.enqueue(create_user_message([TextBlock(text="Read the big file")]))
     await agent.run()
 
-    # Verify exact 0.2.2-rc.5 event ordering at start of log
-    assert [ev.type for ev in session.events[:4]] == [
-        "turn/start",
-        "step/start",
-        "system/message",
-        "user/message",
+    # Inbox insertion and claim are durable rc.5 events on either side of turn/start.
+    assert [event.type for event in session.events[:6]] == [
+        "agent/inbox/spliced", "turn/start", "agent/inbox/spliced",
+        "step/start", "system/message", "user/message",
     ]
-    assert session.events[2].data.turn == 1
-    assert session.events[2].data.step == 1
+    assert session.events[4].data.turn == 1
+    assert session.events[4].data.step == 1
 
     # Idle manual compaction -> must emit explicit "turn": null on compaction/start and compaction/end
     meter = TokenMeter()
@@ -445,18 +443,11 @@ const mod = await import(pathToFileURL(validatorPath).href);
 const lines = readFileSync(logPath, 'utf8').trim().split(/\\r?\\n/).map(l => JSON.parse(l));
 const header = lines[0];
 const events = lines.slice(1);
-const known = new Set([
-  'turn/start','turn/end','step/start','step/end',
-  'user/message','developer/message','system/message','assistant/message','assistant/attempt',
-  'tool/call','tool/result','request/header','request/context','session/end-seed',
-  'compaction/start','compaction/summary','compaction/end','compaction/prune',
-  'session/title','session/title-llm-request','command/run','command/done',
-  'llm/retry','llm/retry-started','tool/ptc-dispatch-start','tool/ptc-dispatch'
-]);
+const { KNOWN_SESSION_EVENT_TYPES } = await import(new URL('../../dsh-session/lib/index.js', pathToFileURL(validatorPath)));
 for (const ev of events) {
   mod.assertV4RowAdmission(ev);
 }
-mod.assertReleasedV4Relationships({ header, events }, known);
+mod.assertReleasedV4Relationships({ header, events }, KNOWN_SESSION_EVENT_TYPES);
 console.log('OFFICIAL_V4_VALIDATOR_OK', events.length);
 """
     proc = subprocess.run(

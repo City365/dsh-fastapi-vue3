@@ -20,7 +20,7 @@ from __future__ import annotations
 import json
 from typing import Annotated, Any, Literal, Union
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_serializer
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_serializer, model_validator
 
 from dsh.contracts import HarnessError
 
@@ -174,9 +174,17 @@ class UpdateSessionModelRequest(WireModel):
 class ForkSessionRequest(WireModel):
     """Fork one session at an optional turn or event sequence boundary."""
 
+    atSeq: int | None = Field(None, strict=True, ge=0, le=9_007_199_254_740_991)
     upToTurn: int | None = None
     upToSeq: int | None = None
+    origin: Literal["side"] | None = None
     title: str | None = None
+
+    @model_validator(mode="after")
+    def validate_boundary(self) -> "ForkSessionRequest":
+        if self.atSeq is not None and (self.upToSeq is not None or self.upToTurn is not None):
+            raise ValueError("atSeq cannot be combined with upToSeq or upToTurn")
+        return self
 
 
 class ProviderProfilesUpdateRequest(WireModel):

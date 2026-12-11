@@ -83,6 +83,7 @@ export class SessionConnection {
       this.#startHeartbeat()
     })
     socket.addEventListener('message', (event: MessageEvent<string>) => {
+      if (this.#socket !== socket || this.#stopped) return
       this.#lastFrameAt = Date.now()
       const frame = decodeFrame(event.data)
       if (frame === null) return

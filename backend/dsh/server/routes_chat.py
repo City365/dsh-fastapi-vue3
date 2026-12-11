@@ -111,7 +111,7 @@ async def post_message(
 
 @router.post("/sessions/{session_id}/interrupt", response_model=schemas.OkResponse)
 async def post_interrupt(session_id: str, request: Request) -> schemas.OkResponse:
-    """Cancel the live turn and drop queued prompts.
+    """Cancel the live turn and retain queued prompts for the next wake.
 
     :param session_id: session to interrupt.
     :param request: the current request.

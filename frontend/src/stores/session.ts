@@ -142,6 +142,7 @@ export const useSessionStore = defineStore('session', () => {
   const projections = shallowRef<Record<string, unknown>>({})
 
   /** Optimistic bubble shown between the submit click and the `user/message` echo. */
+  const queuedMessages = shallowRef<UserMessage[]>([])
   const pendingUser = shallowRef<{ text: string; time: number } | null>(null)
   const sending = ref(false)
   const sendError = ref<string | null>(null)
@@ -599,6 +600,7 @@ export const useSessionStore = defineStore('session', () => {
   // -------------------------------------------------------------------------
 
   function disconnect(): void {
+    queuedMessages.value = []
     connection?.close()
     connection = null
     connectionState.value = 'closed'
@@ -678,13 +680,19 @@ export const useSessionStore = defineStore('session', () => {
     messageSeqById = new Map()
     pendingUser.value = null
     try {
-      applySnapshot(await getSnapshot(id))
+      const loaded = await getSnapshot(id)
+      if (sessionId.value !== id) return
+      applySnapshot(loaded)
     } catch (cause) {
+      if (sessionId.value !== id) return
+      if (cause instanceof ApiError && cause.status === 404) {
+        startDraftSession()
+        return
+      }
       loadError.value = cause instanceof Error ? cause.message : String(cause)
-      loading.value = false
       return
     } finally {
-      loading.value = false
+      if (sessionId.value === id || sessionId.value === null) loading.value = false
     }
     connect()
     void refreshInsights()
@@ -702,10 +710,17 @@ export const useSessionStore = defineStore('session', () => {
       onFrame(frame) {
         switch (frame.type) {
           case 'snapshot':
-            if (frame.payload?.header?.id === sessionId.value) applySnapshot(frame.payload)
+            if (frame.payload?.header?.id !== sessionId.value) return
+            queuedMessages.value = frame.queuedMessages ?? []
+            applySnapshot(frame.payload)
+            resetLive()
+            for (const chunk of frame.streamPrefix ?? []) applyStreamFrame(chunk)
             return
           case 'event':
             appendEvent(frame.event)
+            return
+          case 'queue':
+            queuedMessages.value = frame.messages
             return
           case 'stream':
             applyStreamFrame(frame.frame)
@@ -1091,6 +1106,7 @@ export const useSessionStore = defineStore('session', () => {
     loadingOlderEvents,
     oldestSeq,
     projections,
+    queuedMessages,
     pendingUser,
     sending,
     sendError,

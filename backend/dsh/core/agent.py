@@ -267,7 +267,6 @@ class Agent:
         turn_stopping_hooks: Sequence[Callable[..., Any]] | None = None,
     ) -> None:
         self.session = session
-        self.inbox = Inbox()
         self._llm = llm
         self._tools = tools
         self._pipeline = pipeline
@@ -288,11 +287,13 @@ class Agent:
         self._cancelled = False
         self._turn = 0
         self._step = 0
+        self._active_chunks: list[TimedStreamChunk] | None = None
         self._idle_waiters: list[asyncio.Future[None]] = []
         # Match 0.2.2-rc.5 ReactLoopAgent: each attached Agent instance logs its
         # own initial/resume request/header anchor and tracks surface generation.
         self._request_header_logged = False
         self._request_surface_generation = self.session.surface.content_generation
+        self.inbox = Inbox(session, on_next_turn_changed=lambda rows: self._emit({"type": "agent/queue", "messages": rows}))
         self._restore_from_log()
 
     def on_turn_stopping(self, hook: Callable[..., Any]) -> Callable[[], None]:
@@ -413,6 +414,17 @@ class Agent:
             }
         )
 
+    def active_stream_frames(self) -> list[dict[str, Any]]:
+        """Capture the current attempt at the same boundary as a new subscription."""
+        if self._active_chunks is None:
+            return []
+        frames = [{"frame": "start", "turn": self._turn, "step": self._step}]
+        for item in self._active_chunks:
+            frame = _chunk_frame(item.chunk)
+            if frame is not None:
+                frames.append(frame)
+        return frames
+
     def _emit_stream(self, frame: dict[str, Any]) -> None:
         """Publish one assistant-stream frame.
 
@@ -470,13 +482,14 @@ class Agent:
             if should_wake and self._on_wake_after_maintenance is not None:
                 self._on_wake_after_maintenance()
 
-    def cancel(self) -> None:
-        """Cancel the live activity and discard queued input.
+    def cancel(self, *, keep_inbox: bool = False) -> None:
+        """Cancel the live activity, optionally retaining queued input.
 
         A running turn settles at its next chunk or step boundary and writes
         ``turn/end{reason:{kind:"aborted",reason:{kind:"user"}}}``.
         """
-        self.inbox.clear()
+        if not keep_inbox:
+            self.inbox.clear()
         self._wake_requested = False
         if self._status is AgentStatus.running:
             self._abort.set()
@@ -699,6 +712,7 @@ class Agent:
             if first_attempt:
                 for message in step_messages:
                     self.session.append("user/message", message, surface_op="append")
+                self.inbox.commit_claims()
                 first_attempt = False
             self._write_request_header(turn, step, schemas)
             self._check_aborted()
@@ -1016,6 +1030,7 @@ class Agent:
         stream_started = False
         try:
             self._check_aborted()
+            self._active_chunks = timed
             self._emit_stream({"frame": "start", "turn": turn, "step": step})
             stream_started = True
             async for chunk in stream:
@@ -1046,6 +1061,7 @@ class Agent:
                 )
             raise _StreamFailure(_failure_of(error)) from error
         finally:
+            self._active_chunks = None
             if stream_started:
                 self._emit_stream({"frame": "end", "turn": turn, "step": step})
 
