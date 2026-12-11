@@ -6,8 +6,10 @@ import json
 import os
 import re
 from dataclasses import dataclass, replace
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Any, Sequence
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from tzlocal import get_localzone_name
@@ -58,16 +60,86 @@ def _fold(state: _ContextState, event: Any) -> _ContextState:
     return state
 
 
+_ROOT_AGENT_NAME = "lead"
+
+
+def _advertised_web_url() -> str | None:
+    raw = os.environ.get("DSH_FASTAPI_PUBLIC_URL")
+    if not raw:
+        return None
+    try:
+        parts = urlsplit(raw)
+        if (
+            any(char.isspace() or ord(char) < 32 or char == "\\" for char in raw)
+            or parts.scheme not in ("http", "https")
+            or not parts.hostname
+            or parts.username is not None
+            or "?" in raw
+            or "#" in raw
+            or parts.port == 0
+        ):
+            raise ValueError
+    except ValueError as error:
+        raise ValueError("DSH_FASTAPI_PUBLIC_URL must be an absolute HTTP(S) URL without credentials, query, or fragment") from error
+    return raw.rstrip("/")
+
+
+def _agent_identity(
+    session: Session, parent: Session | None, can_message_children: bool,
+) -> str:
+    if session.header.origin != "subagent":
+        identity = f"You are the root agent. Your name is {json.dumps(_ROOT_AGENT_NAME)}."
+    elif parent is None:
+        return (
+            f"Your agent id is {json.dumps(session.id)}. Your subagent tree root is unavailable. "
+            "Continue independent work; subagent discovery and messaging require an active root."
+        )
+    else:
+        parent_name = parent.id if parent.header.origin == "subagent" else _ROOT_AGENT_NAME
+        identity = "\n".join((
+            f"You are a subagent delegated by agent {json.dumps(parent_name)}.",
+            f"Your name is {json.dumps(session.id)}.",
+            f"The root agent of your collaboration tree is {json.dumps(_ROOT_AGENT_NAME)}.",
+        ))
+    if can_message_children:
+        identity += (
+            '\n\nTo message a delegated subagent, use '
+            'send_agent_message({ agentId: "<agent-id>", message: "..." }).'
+        )
+    return identity
+
+
 class WindowsStandardContext:
     """Prepare model-visible context from live contributors and committed events."""
 
     def __init__(self, home: Path, projections: SessionProjectionRegistry) -> None:
         self.skills = StandardSkillLoader(home)
+        package = Path(__file__).resolve().parents[1]
+        checkout = package.parent.parent
+        self._implementation = checkout if (package.parent / "pyproject.toml").is_file() else package
+        self._public_url = _advertised_web_url()
+        self._listener_url: str | None = None
         self._fallback_zone = os.environ.get("DSH_FASTAPI_STANDARD_TIME_ZONE") or get_localzone_name()
         ZoneInfo(self._fallback_zone)
         self._state = projections.register(
             ProjectionDefinition("windowsStandardContext", lambda _header: _ContextState(), _fold)
         )
+
+    def record_web_listener(self, server: tuple[str, int] | None, scheme: str) -> None:
+        """Read the mounted SPA origin from the server socket, without request Host headers."""
+        if self._public_url is not None or server is None or scheme not in ("http", "https"):
+            return
+        host, port = server
+        if not isinstance(port, int) or not 0 < port <= 65535:
+            return
+        try:
+            address = ip_address(host)
+        except ValueError:
+            return
+        if address.is_unspecified:
+            return
+        authority = f"[{address}]" if address.version == 6 else str(address)
+        self._listener_url = f"{scheme}://{authority}:{port}"
 
     def messages(
         self,
@@ -77,7 +149,9 @@ class WindowsStandardContext:
         claimed: Sequence[UserMessage],
         *,
         policy: str,
-        tool_visible: bool,
+        approval_policy: str,
+        parent: Session | None,
+        tool_names: set[str],
         first_attempt: bool,
     ) -> list[UserMessage]:
         """Return only new or superseding contributions in request order."""
@@ -88,7 +162,32 @@ class WindowsStandardContext:
                 text=f"Current working directory: {json.dumps(session.header.cwd, ensure_ascii=False)}.",
             ),
             ContextSection(name="sandbox:policy", text=policy),
+            ContextSection(
+                name="approval:policy",
+                text=(
+                    "Approval prompts are disabled in this session: actions that require approval are rejected "
+                    "automatically — do not request sandbox escalation (do not set `sandbox_permissions`)."
+                    if approval_policy == "never" else
+                    "Approval prompts are enabled in this session: operations that require approval may ask through "
+                    "the configured answerers; without an available answerer, the request fails closed."
+                ),
+            ),
+            ContextSection(
+                name="subagent:identity",
+                text=_agent_identity(session, parent, "send_agent_message" in tool_names),
+            ),
+            ContextSection(
+                name="harness:source",
+                text="Current DeepSeek Harness implementation checkout: "
+                + json.dumps(str(self._implementation), ensure_ascii=False) + ".",
+            ),
         )
+        web_url = self._public_url or self._listener_url
+        if web_url is not None:
+            sections += (ContextSection(
+                name="app:web-surface",
+                text=f"Current DeepSeek Harness Web GUI URL: {json.dumps(web_url, ensure_ascii=False)}.",
+            ),)
         messages: list[UserMessage] = []
         if state.runtime_sections != sections:
             intro = "The following information describes your current session:"
@@ -105,7 +204,7 @@ class WindowsStandardContext:
             ))
         if not first_attempt:
             return messages
-        messages.extend(build_skill_pre_step_messages(self.skills, session, claimed, tool_visible=tool_visible))
+        messages.extend(build_skill_pre_step_messages(self.skills, session, claimed, tool_visible="skill" in tool_names))
         sample = now_ms()
         if state.last_sample is not None and 0 <= sample - state.last_sample < 600_000:
             return messages

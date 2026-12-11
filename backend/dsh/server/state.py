@@ -736,6 +736,11 @@ class AppState:
         except HarnessError:
             return None
 
+    def record_web_listener(self, server: tuple[str, int] | None, scheme: str) -> None:
+        """Publish the live address of the mounted Web GUI to the Standard context."""
+        if self._windows_standard_context is not None:
+            self._windows_standard_context.record_web_listener(server, scheme)
+
     def uses_windows_standard_context(self, session: Session) -> bool:
         """Return whether this session uses the Windows Standard request contributors."""
         preset = self._session_preset(session)
@@ -1650,13 +1655,16 @@ class AppState:
                     session.header.cwd,
                     self.permissions.get_additional_writable_roots(session.id),
                 )
+                parent_agent = self._agents.get(session.header.parentSession or "")
                 return context.messages(
                     session,
                     turn,
                     step,
                     claimed,
                     policy=policy,
-                    tool_visible=any(schema.name == "skill" for schema in agent._effective_schemas()),
+                    approval_policy=self.permissions.get_approval_policy(session.id, session=session),
+                    parent=parent_agent.session if parent_agent is not None else None,
+                    tool_names={schema.name for schema in agent._effective_schemas()},
                     first_attempt=first_attempt,
                 )
 

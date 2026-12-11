@@ -71,6 +71,8 @@ FastAPI 启动时由 `build_state()` 读取 `backend/dsh/preset/windows-standard
 
 Standard 的请求上下文按用户正文、工作目录与权限快照、可用技能目录、采样时间排列。已提交的上下文随历史回放，工作目录和技能变化时才追加新快照，采样时间沿用原版十分钟刷新窗口。技能从项目 `.dsh/skills` 和 `.agents/skills`、`DSH_FASTAPI_STANDARD_SKILL_DIRS` 配置的插件根、服务 home 和共享 Agents home 扫描，Windows 使用分号分隔多个插件根。时间优先采用本轮的唯一浏览器时区，缺省时用宿主时区或 `DSH_FASTAPI_STANDARD_TIME_ZONE`。
 
+运行快照还会读取会话的实际审批策略、代理身份及当前后端的代码位置。同源托管 Vue 时，Web 地址取 ASGI 监听地址。反向代理和前后端独立部署可用 `DSH_FASTAPI_PUBLIC_URL` 声明用户访问的 Web 地址。该地址不含凭据、查询参数或片段。
+
 ### 前端
 
 ```powershell
