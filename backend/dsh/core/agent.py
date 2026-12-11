@@ -548,18 +548,16 @@ class Agent:
     def _assemble_prompt(self, schemas: Sequence[Any]) -> str:
         """Invoke the prompt assembler, passing session ``cwd`` and dynamic sections when supported."""
         session_cwd = self.session.header.cwd
-        base_text: str
-        if session_cwd:
-            try:
-                params = inspect.signature(self._prompt.assemble).parameters
-            except (TypeError, ValueError):
-                params = {}
-            if "cwd" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
-                base_text = self._prompt.assemble(tools=schemas, cwd=session_cwd)
-            else:
-                base_text = self._prompt.assemble(tools=schemas)
-        else:
-            base_text = self._prompt.assemble(tools=schemas)
+        try:
+            params = inspect.signature(self._prompt.assemble).parameters
+        except (TypeError, ValueError):
+            params = {}
+        options: dict[str, Any] = {"tools": schemas}
+        if session_cwd and ("cwd" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())):
+            options["cwd"] = session_cwd
+        if "model" in params:
+            options["model"] = self._call_config().model
+        base_text = self._prompt.assemble(**options)
 
         if self._dynamic_prompt_provider is not None:
             try:

@@ -141,6 +141,10 @@ class WindowsStandardContext:
         authority = f"[{address}]" if address.version == 6 else str(address)
         self._listener_url = f"{scheme}://{authority}:{port}"
 
+    def has_web_surface(self) -> bool:
+        """Return whether there is an advertised GUI for the prompt to describe."""
+        return self._public_url is not None or self._listener_url is not None
+
     def messages(
         self,
         session: Session,

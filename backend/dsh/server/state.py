@@ -48,6 +48,7 @@ from dsh.core.repair import repair_open_turn
 from dsh.core.session import Session, SessionStore
 from dsh.core.system_prompt import SECTION_ORDERS, PromptSection, SystemPromptAssembler
 from dsh.context.windows_standard import WindowsStandardContext
+from dsh.context.windows_standard_prompt import WindowsStandardPromptAssembler
 from dsh.credentials import CredentialStore
 from dsh.goal import GoalStore, UpdateGoalTool
 from dsh.guard import RepeatToolReminder
@@ -787,6 +788,16 @@ class AppState:
         """Build a session-scoped :class:`SystemPromptAssembler` honoring its preset."""
         preset = self._session_preset(session)
         workdir = session.header.cwd or self.settings.cwd or str(Path.cwd())
+        standard_context = self._windows_standard_context
+        if standard_context is not None and self.uses_windows_standard_context(session):
+            return WindowsStandardPromptAssembler(
+                cwd=workdir,
+                sections=tuple(extra_sections),
+                include_environment=False,
+                host_sections=lambda: self.prompt.sections,
+                policy_sections=lambda: self._windows_standard_policy_sections(session),
+                has_web_surface=standard_context.has_web_surface,
+            )
         if preset is None:
             extras = list(extra_sections)
             if not extras:
@@ -849,11 +860,29 @@ class AppState:
             filtered.append(entry)
         return filtered
 
+    def _windows_standard_policy_sections(self, session: Session) -> list[PromptSection]:
+        """Render the active policy plugins into the Standard system prompt order."""
+        sections: list[PromptSection] = []
+        plan = self.plan_manager.get_state(session.id)
+        if plan.get("active"):
+            path = plan.get("planPath") or "plan.md"
+            sections.append(PromptSection(
+                "plan:policy", 500,
+                "You are in plan mode. Stay in plan mode until the user approves your plan through exit_plan_mode "
+                "or switches the session mode. Explore first using read-only tools. "
+                f"Only edits to the current plan file ({path}) are permitted before approval.",
+            ))
+        if self.team.is_mode_enabled(session.id):
+            sections.append(PromptSection("agent-team:policy", 600, TEAM_COORDINATION_PROMPT))
+        return sections
+
     def _session_dynamic_prompt_sections(self, session: Session) -> list[str]:
         """Inject active permission policy, plan-mode status, and team collaboration guidance."""
+        if self.uses_windows_standard_context(session):
+            return []
         sections: list[str] = []
         preset = self._session_preset(session)
-        if (preset is None or preset.includeRuntimeContext) and not self.uses_windows_standard_context(session):
+        if preset is None or preset.includeRuntimeContext:
             perm_preset = self.permissions.get_preset(session.id, session=session)
             sections.append(
                 render_policy_context(
@@ -1625,6 +1654,12 @@ class AppState:
         """
         factory = self.loop.create_agent
         effective_prompt = prompt
+        if self.uses_windows_standard_context(session):
+            child_sections = (
+                section for section in (prompt.sections if prompt is not None else ())
+                if section.name in ("subagent:delegation", "subagent:role")
+            )
+            effective_prompt = self._build_session_prompt_assembler(session, child_sections)
         if effective_prompt is None and self._session_preset(session) is not None:
             effective_prompt = self._build_session_prompt_assembler(session)
         scoped_tools = self._build_preset_tool_scope(session)
