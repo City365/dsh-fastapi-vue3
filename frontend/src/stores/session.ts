@@ -678,13 +678,19 @@ export const useSessionStore = defineStore('session', () => {
     messageSeqById = new Map()
     pendingUser.value = null
     try {
-      applySnapshot(await getSnapshot(id))
+      const loaded = await getSnapshot(id)
+      if (sessionId.value !== id) return
+      applySnapshot(loaded)
     } catch (cause) {
+      if (sessionId.value !== id) return
+      if (cause instanceof ApiError && cause.status === 404) {
+        startDraftSession()
+        return
+      }
       loadError.value = cause instanceof Error ? cause.message : String(cause)
-      loading.value = false
       return
     } finally {
-      loading.value = false
+      if (sessionId.value === id || sessionId.value === null) loading.value = false
     }
     connect()
     void refreshInsights()

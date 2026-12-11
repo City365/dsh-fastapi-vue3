@@ -500,7 +500,23 @@ const shellGridStyle = computed<Record<string, string>>(() => {
 const heartTimer = ref<ReturnType<typeof setInterval> | null>(null)
 const shortcutDisposers: Array<() => void> = []
 
+const activeSessionKey = 'dsh.activeSessionId'
+watch(sessionId, (id) => {
+  try {
+    if (id) window.sessionStorage.setItem(activeSessionKey, id)
+    else window.sessionStorage.removeItem(activeSessionKey)
+  } catch {
+    // Storage may be disabled in this browser.
+  }
+}, { flush: 'sync' })
+
 onMounted(() => {
+  try {
+    const saved = window.sessionStorage.getItem(activeSessionKey)
+    if (saved && !sessionId.value) void sessionStore.openSession(saved)
+  } catch {
+    // Start on the draft when tab storage is unavailable.
+  }
   void boot()
   window.addEventListener('pointerdown', onShellPointerDown, true)
   try {
