@@ -33,10 +33,11 @@ __all__ = [
 ]
 
 ScheduleStatus = Literal["active", "paused", "completed"]
-ScheduleTargetKind = Literal["session", "new"]
+ScheduleTargetKind = Literal["session", "new", "new_once"]
 ScheduleCallback = Callable[["ScheduleRecord"], Awaitable[Any]]
 
-MAX_DELIVERY_HISTORY = 20
+MAX_DELIVERY_HISTORY = 100
+RUN_NOW_INTERVAL_MS = 60_000
 
 
 @dataclass
@@ -47,6 +48,7 @@ class ScheduleDeliveryReceipt:
     targetSessionId: str
     scheduledAt: int
     deliveredAt: int
+    prompt: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -54,6 +56,7 @@ class ScheduleDeliveryReceipt:
             "targetSessionId": self.targetSessionId,
             "scheduledAt": self.scheduledAt,
             "deliveredAt": self.deliveredAt,
+            "prompt": self.prompt,
         }
 
     @classmethod
@@ -63,6 +66,7 @@ class ScheduleDeliveryReceipt:
             targetSessionId=str(raw.get("targetSessionId", "")),
             scheduledAt=int(raw.get("scheduledAt", 0)),
             deliveredAt=int(raw.get("deliveredAt", 0)),
+            prompt=raw.get("prompt") if isinstance(raw.get("prompt"), str) else None,
         )
 
 _FIELD_BOUNDS: tuple[tuple[str, int, int], ...] = (
@@ -244,7 +248,9 @@ class ScheduleRecord:
             status = "active"
         session_id = str(raw.get("sessionId", ""))
         raw_target = str(raw.get("targetKind") or ("session" if session_id.strip() else "new"))
-        target_kind: ScheduleTargetKind = "new" if raw_target == "new" else "session"
+        target_kind: ScheduleTargetKind = (
+            "new_once" if raw_target == "new_once" else "new" if raw_target == "new" else "session"
+        )
         raw_last = raw.get("lastDelivery")
         last_delivery = (
             ScheduleDeliveryReceipt.from_dict(raw_last) if isinstance(raw_last, dict) else None
@@ -255,6 +261,8 @@ class ScheduleRecord:
             for item in (raw_deliveries or [])
             if isinstance(item, dict)
         ]
+        if not deliveries and last_delivery is not None:
+            deliveries.append(last_delivery)
         return cls(
             id=str(raw["id"]),
             sessionId=session_id,
@@ -290,6 +298,7 @@ class ScheduleManager:
         self._on_trigger = on_trigger
         self._records: dict[str, ScheduleRecord] = {}
         self._tasks: dict[str, asyncio.Task[Any]] = {}
+        self._delivery_locks: dict[str, asyncio.Lock] = {}
         self._load()
 
     def set_callback(self, on_trigger: ScheduleCallback | None) -> None:
@@ -320,6 +329,69 @@ class ScheduleManager:
         task = self._tasks.pop(schedule_id, None)
         if task is not None and not task.done():
             task.cancel()
+
+    def bind_new_session(self, record: ScheduleRecord, session_id: str) -> None:
+        """Commit the reusable target before admitting its first delivery."""
+        record.sessionId = session_id
+        try:
+            self._save()
+        except OSError:
+            record.sessionId = ""
+            raise
+
+    def _check_delivery_idle(self, schedule_id: str) -> None:
+        lock = self._delivery_locks.get(schedule_id)
+        if lock is not None and lock.locked():
+            raise HarnessError("自动化任务正在投递，请稍后重试。", "SCHEDULE_BUSY")
+
+    def delivery_history(self, schedule_id: str, *, before: int | None, limit: int) -> dict[str, Any]:
+        record = self.get(schedule_id)
+        # An ordinal cursor is independent of wall time and new appends.
+        end = max(record.runCount, len(record.deliveries))
+        start = end - len(record.deliveries)
+        if before is not None and not start + 1 < before <= end:
+            raise HarnessError("投递记录游标已失效，请刷新。", "INVALID_SCHEDULE_CURSOR")
+        stop_index = len(record.deliveries) if before is None else before - start - 1
+        first_index = max(0, stop_index - limit)
+        deliveries = record.deliveries[first_index:stop_index]
+        return {
+            "deliveries": [entry.to_dict() for entry in reversed(deliveries)],
+            "nextBefore": start + first_index + 1 if first_index else None,
+            "historyTruncated": start > 0,
+        }
+
+    async def run_now(
+        self,
+        schedule_id: str,
+        *,
+        delivery_pending: Callable[[ScheduleRecord], bool] | None = None,
+    ) -> ScheduleRecord:
+        """Admit one extra delivery while preserving the scheduled occurrence."""
+        record = self.get(schedule_id)
+        self._check_delivery_idle(schedule_id)
+        async with self._delivery_locks.setdefault(schedule_id, asyncio.Lock()):
+            now = _now_ms()
+            if record.lastRunAt is not None and now - record.lastRunAt < RUN_NOW_INTERVAL_MS:
+                raise HarnessError("距离上次投递不足一分钟。", "SCHEDULE_COOLDOWN")
+            if delivery_pending is not None and delivery_pending(record):
+                raise HarnessError("这项任务已在会话中排队或执行。", "SCHEDULE_BUSY")
+            if not await self._deliver_and_record(record, now, one_shot=False):
+                raise HarnessError(record.lastError or "投递失败", "SCHEDULE_DELIVERY_FAILED")
+        return record
+
+    async def _deliver_on_timer(
+        self, record: ScheduleRecord, scheduled_at_ms: int, *, one_shot: bool
+    ) -> None:
+        while record.status == "active":
+            async with self._delivery_locks.setdefault(record.id, asyncio.Lock()):
+                # An immediate run can have occurred while this timer was sleeping.
+                previous_slot = record.lastDelivery.scheduledAt if record.lastDelivery else 0
+                earliest = previous_slot + RUN_NOW_INTERVAL_MS
+                wait_ms = earliest - _now_ms() if scheduled_at_ms < earliest else 0
+                if wait_ms <= 0:
+                    await self._deliver_and_record(record, scheduled_at_ms, one_shot=one_shot)
+                    return
+            await asyncio.sleep(wait_ms / 1000)
 
     async def _deliver_and_record(
         self,
@@ -363,6 +435,8 @@ class ScheduleManager:
                 deliveredAt=delivered_at,
             )
 
+        receipt.scheduledAt = scheduled_at_ms
+        receipt.prompt = record.prompt
         record.lastError = None
         record.lastDelivery = receipt
         record.deliveries.append(receipt)
@@ -406,7 +480,7 @@ class ScheduleManager:
                         await asyncio.sleep(wait_s)
                         if record.status != "active":
                             return
-                        await self._deliver_and_record(record, target_ms, one_shot=True)
+                        await self._deliver_on_timer(record, target_ms, one_shot=True)
                         return
 
                     if record.cronExpression:
@@ -419,7 +493,7 @@ class ScheduleManager:
                         await asyncio.sleep(wait_s)
                         if record.status != "active":
                             return
-                        await self._deliver_and_record(record, target_ms, one_shot=False)
+                        await self._deliver_on_timer(record, target_ms, one_shot=False)
                     else:
                         return
             except asyncio.CancelledError:
@@ -463,12 +537,12 @@ class ScheduleManager:
         clean_preset = agent_preset.strip() if agent_preset and agent_preset.strip() else None
         resolved_target: ScheduleTargetKind = (
             target_kind
-            if target_kind in ("session", "new")
+            if target_kind in ("session", "new", "new_once")
             else ("session" if session_id and session_id.strip() else "new")
         )
         record = ScheduleRecord(
             id=f"sch_{uuid.uuid4().hex[:8]}",
-            sessionId=session_id,
+            sessionId=session_id if resolved_target == "session" else "",
             title=clean_title,
             cwd=clean_cwd,
             targetKind=resolved_target,
@@ -504,6 +578,7 @@ class ScheduleManager:
     def pause(self, schedule_id: str) -> ScheduleRecord:
         """Pause an active schedule and cancel its pending timer."""
         record = self.get(schedule_id)
+        self._check_delivery_idle(schedule_id)
         self._cancel_task(schedule_id)
         if record.status == "active":
             record.status = "paused"
@@ -514,6 +589,7 @@ class ScheduleManager:
     def resume(self, schedule_id: str) -> ScheduleRecord:
         """Resume a paused schedule and re-arm its timer."""
         record = self.get(schedule_id)
+        self._check_delivery_idle(schedule_id)
         if record.status == "paused":
             record.status = "active"
             if record.cronExpression:
@@ -535,34 +611,46 @@ class ScheduleManager:
         cron_expression: str | None = None,
         delay_seconds: float | None = None,
         status: str | None = None,
+        target_kind: ScheduleTargetKind | None = None,
+        clear_cwd: bool = False,
     ) -> ScheduleRecord:
         """Update schedule metadata, trigger expression, or status."""
         record = self.get(schedule_id)
+        self._check_delivery_idle(schedule_id)
+        if target_kind == "session" and record.targetKind != "session":
+            raise HarnessError("没有可关联的现有会话。", "INVALID_REQUEST")
+        if prompt is not None and not prompt.strip():
+            raise HarnessError("schedule prompt must be non-empty", "INVALID_REQUEST")
+        if cron_expression is not None:
+            validate_cron(cron_expression.strip())
+        if delay_seconds is not None and delay_seconds <= 0:
+            raise HarnessError("delaySeconds must be positive", "INVALID_REQUEST")
+        normalized = "completed" if status == "ended" else status
+        if normalized not in (None, "active", "paused", "completed"):
+            raise HarnessError(f'invalid schedule status "{status}"', "INVALID_REQUEST")
+        if target_kind is not None and record.targetKind != target_kind:
+            record.targetKind = target_kind
+            record.sessionId = ""
         if title is not None:
             record.title = title.strip() or None
         if prompt is not None:
-            if not prompt.strip():
-                raise HarnessError("schedule prompt must be non-empty", "INVALID_REQUEST")
             record.prompt = prompt.strip()
-        if cwd is not None:
-            record.cwd = cwd.strip() or None
+        if cwd is not None or clear_cwd:
+            next_cwd = (cwd or '').strip() or None
+            if record.targetKind == "new_once" and next_cwd != record.cwd:
+                record.sessionId = ""
+            record.cwd = next_cwd
         if cron_expression is not None:
             clean_cron = cron_expression.strip()
-            validate_cron(clean_cron)
             record.cronExpression = clean_cron
             record.delaySeconds = None
             record.nextRunAt = int(next_cron_time(clean_cron).timestamp() * 1000)
         elif delay_seconds is not None:
-            if delay_seconds <= 0:
-                raise HarnessError("delaySeconds must be positive", "INVALID_REQUEST")
             record.delaySeconds = delay_seconds
             record.cronExpression = None
             record.nextRunAt = _now_ms() + int(delay_seconds * 1000)
 
-        if status is not None:
-            normalized = "completed" if status == "ended" else status
-            if normalized not in ("active", "paused", "completed"):
-                raise HarnessError(f'invalid schedule status "{status}"', "INVALID_REQUEST")
+        if normalized is not None:
             if normalized == "paused":
                 return self.pause(schedule_id)
             if normalized == "active":
@@ -586,10 +674,15 @@ class ScheduleManager:
 
     def clear_completed(self) -> int:
         """Delete all completed/ended schedules and return how many were removed."""
-        ended_ids = [sid for sid, rec in self._records.items() if rec.status == "completed"]
+        ended_ids = [
+            sid for sid, rec in self._records.items()
+            if rec.status == "completed"
+            and not (sid in self._delivery_locks and self._delivery_locks[sid].locked())
+        ]
         for sid in ended_ids:
             self._cancel_task(sid)
             del self._records[sid]
+            self._delivery_locks.pop(sid, None)
         if ended_ids:
             self._save()
         return len(ended_ids)
@@ -598,7 +691,9 @@ class ScheduleManager:
         """Cancel and remove a schedule."""
         if schedule_id not in self._records:
             raise HarnessError(f'schedule "{schedule_id}" not found', "SCHEDULE_NOT_FOUND")
+        self._check_delivery_idle(schedule_id)
         self._cancel_task(schedule_id)
+        self._delivery_locks.pop(schedule_id, None)
         del self._records[schedule_id]
         self._save()
         return True

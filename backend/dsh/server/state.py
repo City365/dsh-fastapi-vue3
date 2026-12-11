@@ -667,9 +667,32 @@ class AppState:
         self.apply_builtin_config()
         self.schedules.set_callback(self._deliver_schedule)
 
+    def schedule_delivery_pending(self, record: ScheduleRecord) -> bool:
+        """Check for an in-flight delivery from this task in its fixed target."""
+        if record.targetKind == "new" or not record.sessionId:
+            return False
+        session = self.session(record.sessionId)
+
+        def from_schedule(message: Any) -> bool:
+            return message.source.kind == "schedule" and message.source.scheduleId == record.id
+
+        task = self._tasks.get(session.id)
+        if task is None or task.done():
+            # A stopped session's parked inbox can be woken by a new delivery.
+            return False
+        queues, claims = replay_inbox(session.events)
+        if any(from_schedule(message) for message in (*queues["next-turn"], *queues["next-step"], *claims)):
+            return True
+        for event in reversed(session.events):
+            if event.type in ("turn/start", "turn/end"):
+                break
+            if event.type == "user/message" and from_schedule(event.data):
+                return True
+        return False
+
     async def _deliver_schedule(self, record: ScheduleRecord) -> ScheduleDeliveryReceipt:
         """Deliver a fired schedule reminder into its target or newly created session."""
-        if record.targetKind == "session" and record.sessionId.strip():
+        if record.targetKind in ("session", "new_once") and record.sessionId.strip():
             target_session = self.session(record.sessionId.strip())
         else:
             fallback_title = record.title or f"[定时任务] {record.prompt.strip().splitlines()[0][:48]}"
@@ -678,6 +701,8 @@ class AppState:
                 title=fallback_title,
                 agent_preset=record.agentPreset,
             )
+            if record.targetKind == "new_once":
+                self.schedules.bind_new_session(record, target_session.id)
 
         msg = create_user_message(
             [TextBlock(text=record.prompt)],

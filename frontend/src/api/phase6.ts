@@ -114,10 +114,27 @@ export interface SessionSearchHit {
 }
 
 export type ScheduleStatus = 'active' | 'paused' | 'completed'
+export type ScheduleTargetKind = 'session' | 'new_once' | 'new'
+
+export interface ScheduleDelivery {
+  messageId: string
+  targetSessionId: string
+  scheduledAt: number
+  deliveredAt: number
+  prompt?: string | null
+}
+
+export interface ScheduleDeliveryPage {
+  deliveries: ScheduleDelivery[]
+  nextBefore: number | null
+  historyTruncated: boolean
+}
 
 export interface ScheduleRecord {
   id: string
   sessionId: string
+  targetKind: ScheduleTargetKind
+  lastDelivery?: ScheduleDelivery | null
   title?: string | null
   cwd?: string | null
   prompt: string
@@ -132,6 +149,7 @@ export interface ScheduleRecord {
 }
 
 export interface CreateScheduleInput {
+  targetKind?: ScheduleTargetKind
   title?: string | null
   prompt: string
   sessionId?: string | null
@@ -141,6 +159,7 @@ export interface CreateScheduleInput {
 }
 
 export interface UpdateScheduleInput {
+  targetKind?: ScheduleTargetKind
   title?: string | null
   prompt?: string
   cwd?: string | null
@@ -488,6 +507,24 @@ export async function updateSchedule(
     },
   )
   return res.schedule
+}
+
+export async function runScheduleNow(id: string): Promise<ScheduleRecord> {
+  const res = await request<{ schedule: ScheduleRecord }>(
+    `/schedules/${encodeURIComponent(id)}/run`, { method: 'POST' },
+  )
+  return res.schedule
+}
+
+export function listScheduleDeliveries(
+  id: string,
+  before: number | null,
+  signal?: AbortSignal,
+): Promise<ScheduleDeliveryPage> {
+  const query = before === null ? '' : `?before=${before}`
+  return request<ScheduleDeliveryPage>(
+    `/schedules/${encodeURIComponent(id)}/deliveries${query}`, { signal },
+  )
 }
 
 /** Delete one automation schedule by id. */

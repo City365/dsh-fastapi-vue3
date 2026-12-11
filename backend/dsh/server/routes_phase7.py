@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
@@ -31,6 +31,10 @@ _STATUS_BY_CODE: dict[str, int] = {
     "SUBAGENT_NOT_FOUND": 404,
     "TASK_NOT_FOUND": 404,
     "SCHEDULE_NOT_FOUND": 404,
+    "SCHEDULE_BUSY": 409,
+    "SCHEDULE_COOLDOWN": 409,
+    "SCHEDULE_DELIVERY_FAILED": 503,
+    "INVALID_SCHEDULE_CURSOR": 400,
     "SKILL_NOT_FOUND": 404,
     "PRESET_NOT_FOUND": 404,
     "MCP_SERVER_NOT_FOUND": 404,
@@ -153,7 +157,7 @@ class CreateScheduleBody(BaseModel):
     sessionId: str | None = None
     cwd: str | None = None
     agentPreset: str | None = None
-    targetKind: str | None = None
+    targetKind: Literal["session", "new", "new_once"] | None = None
     delaySeconds: float | None = None
     cronExpression: str | None = None
 
@@ -165,6 +169,7 @@ class UpdateScheduleBody(BaseModel):
     delaySeconds: float | None = None
     cronExpression: str | None = None
     status: str | None = None
+    targetKind: Literal["session", "new", "new_once"] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -345,7 +350,7 @@ async def create_global_schedule(body: CreateScheduleBody, request: Request) -> 
             title=body.title,
             cwd=body.cwd,
             agent_preset=body.agentPreset,
-            target_kind="new" if body.targetKind == "new" else ("session" if body.targetKind == "session" else None),
+            target_kind=body.targetKind,
             delay_seconds=body.delaySeconds,
             cron_expression=body.cronExpression,
         )
@@ -367,12 +372,39 @@ async def update_global_schedule(schedule_id: str, body: UpdateScheduleBody, req
             delay_seconds=body.delaySeconds,
             cron_expression=body.cronExpression,
             status=body.status,
+            target_kind=body.targetKind,
+            clear_cwd="cwd" in body.model_fields_set and body.cwd is None,
         )
     except (HarnessError, ValueError) as error:
         if isinstance(error, HarnessError):
             return _err(error)
         return _err(HarnessError(str(error), "INVALID_REQUEST"))
     return {"schedule": _dump(record)}
+
+
+@router.post("/schedules/{schedule_id}/run")
+async def run_schedule_now(schedule_id: str, request: Request) -> Any:
+    state = getattr(request.app.state, "dsh", None)
+    try:
+        schedule = await _schedules(request).run_now(
+            schedule_id, delivery_pending=getattr(state, "schedule_delivery_pending", None)
+        )
+    except HarnessError as error:
+        return _err(error)
+    return {"schedule": _dump(schedule)}
+
+
+@router.get("/schedules/{schedule_id}/deliveries")
+async def list_schedule_deliveries(
+    schedule_id: str,
+    request: Request,
+    before: int | None = Query(None, ge=1),
+    limit: int = Query(20, ge=1, le=20),
+) -> Any:
+    try:
+        return _schedules(request).delivery_history(schedule_id, before=before, limit=limit)
+    except HarnessError as error:
+        return _err(error)
 
 
 @router.delete("/schedules/{schedule_id}")

@@ -120,3 +120,155 @@ async def test_schedule_failed_delivery_records_error_without_marking_completed(
     assert updated.lastError is not None
     assert "nonexistent-session-id" in updated.lastError or "not found" in updated.lastError.lower()
     await state.close_async()
+
+
+@pytest.mark.asyncio
+async def test_run_now_preserves_timer_and_reuses_target_after_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from httpx import ASGITransport, AsyncClient
+
+    from dsh.schedule import scheduler
+    from dsh.server.app import create_app
+
+    home = tmp_path / "home"
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    offset = 0
+    wall_time = scheduler._now_ms
+    monkeypatch.setattr(scheduler, "_now_ms", lambda: wall_time() + offset)
+
+    state = build_state(home=home)
+    async with AsyncClient(transport=ASGITransport(app=create_app(state)), base_url="http://test") as client:
+        response = await client.post("/api/schedules", json={
+            "title": "Reusable digest",
+            "prompt": "First delivery snapshot",
+            "targetKind": "new_once",
+            "delaySeconds": 3600,
+        })
+        assert response.status_code == 200
+        record = response.json()["schedule"]
+        schedule_id = record["id"]
+        assert record["sessionId"] == ""
+        next_run = record["nextRunAt"]
+        response = await client.post(f"/api/schedules/{schedule_id}/run")
+        assert response.status_code == 200
+        first = response.json()["schedule"]
+        target = first["sessionId"]
+        assert target
+        assert first["status"] == "active"
+        assert first["nextRunAt"] == next_run
+        assert first["lastDelivery"]["targetSessionId"] == target
+        assert first["lastDelivery"]["prompt"] == "First delivery snapshot"
+        assert first["lastDelivery"]["scheduledAt"] < next_run
+        duplicate = await client.post(f"/api/schedules/{schedule_id}/run")
+        assert duplicate.status_code == 409
+        assert duplicate.json()["error"]["code"] == "SCHEDULE_COOLDOWN"
+        await state.wait_idle(target, timeout=5)
+    await state.close_async()
+
+    offset = scheduler.RUN_NOW_INTERVAL_MS + 10
+    state = build_state(home=home)
+    async with AsyncClient(transport=ASGITransport(app=create_app(state)), base_url="http://test") as client:
+        response = await client.patch(
+            f"/api/schedules/{schedule_id}", json={"prompt": "Second delivery snapshot", "status": "paused"}
+        )
+        assert response.status_code == 200
+        response = await client.post(f"/api/schedules/{schedule_id}/run")
+        assert response.status_code == 200
+        second = response.json()["schedule"]
+        assert second["status"] == "paused"
+        assert second["nextRunAt"] == next_run
+        assert second["sessionId"] == target
+        assert second["lastDelivery"]["messageId"] != first["lastDelivery"]["messageId"]
+        recent = (await client.get(f"/api/schedules/{schedule_id}/deliveries?limit=1")).json()
+        older = (
+            await client.get(f"/api/schedules/{schedule_id}/deliveries?limit=1&before={recent['nextBefore']}")
+        ).json()
+        assert [entry["prompt"] for page in (recent, older) for entry in page["deliveries"]] == [
+            "Second delivery snapshot", "First delivery snapshot"
+        ]
+        assert older["nextBefore"] is None
+        await state.wait_idle(target, timeout=5)
+        messages = [
+            ev.data.content[0].text for ev in state.session(target).events
+            if ev.type == "user/message" and ev.data.source.kind == "schedule"
+        ]
+        assert messages == ["First delivery snapshot", "Second delivery snapshot"]
+    await state.close_async()
+
+
+@pytest.mark.asyncio
+async def test_immediate_dispatch_serializes_and_does_not_complete_task(tmp_path: Path) -> None:
+    from dsh.contracts import HarnessError
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def deliver(record):
+        entered.set()
+        await release.wait()
+        return {"messageId": "delivery", "targetSessionId": record.sessionId}
+
+    manager = ScheduleManager(tmp_path, on_trigger=deliver)
+    record = manager.create("session", "instruction", delay_seconds=3600)
+    manager.update(record.id, status="completed")
+    pending = asyncio.create_task(manager.run_now(record.id))
+    await entered.wait()
+    try:
+        with pytest.raises(HarnessError) as concurrent:
+            await manager.run_now(record.id)
+        assert concurrent.value.code == "SCHEDULE_BUSY"
+        with pytest.raises(HarnessError):
+            manager.delete(record.id)
+    finally:
+        release.set()
+    saved = await pending
+    assert saved.status == "completed"
+    assert saved.nextRunAt is None
+    assert saved.runCount == 1
+    assert saved.lastDelivery.prompt == "instruction"
+    await manager.stop_all()
+
+
+@pytest.mark.asyncio
+async def test_history_cursor_stays_stable_across_appends_and_detects_pruning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dsh.contracts import HarnessError
+    from dsh.schedule import scheduler
+
+    monkeypatch.setattr(scheduler, "MAX_DELIVERY_HISTORY", 4)
+    monkeypatch.setattr(scheduler, "RUN_NOW_INTERVAL_MS", 0)
+
+    async def deliver(record):
+        # Equal and decreasing wall-clock times must not change append order.
+        return {"messageId": str(record.runCount + 1), "deliveredAt": 100 - record.runCount}
+
+    manager = ScheduleManager(tmp_path, on_trigger=deliver)
+    record = manager.create("session", "historical instruction", delay_seconds=3600)
+    for _ in range(4):
+        await manager.run_now(record.id)
+    page = manager.delivery_history(record.id, before=None, limit=1)
+    assert [item["messageId"] for item in page["deliveries"]] == ["4"]
+    await manager.run_now(record.id)
+    older = manager.delivery_history(record.id, before=page["nextBefore"], limit=2)
+    assert [item["messageId"] for item in older["deliveries"]] == ["3", "2"]
+    assert older["historyTruncated"]
+    assert older["nextBefore"] is None
+    with pytest.raises(HarnessError) as invalid:
+        manager.delivery_history(record.id, before=2, limit=2)
+    assert invalid.value.code == "INVALID_SCHEDULE_CURSOR"
+    await manager.stop_all()
+
+
+def test_legacy_schedule_target_and_receipt_are_read_without_inventing_prompt() -> None:
+    from dsh.schedule import ScheduleRecord
+
+    legacy = ScheduleRecord.from_dict({
+        "id": "legacy", "targetKind": "new", "prompt": "Current instruction", "runCount": 7,
+        "lastDelivery": {"messageId": "old", "targetSessionId": "previous", "deliveredAt": 10},
+    })
+    assert legacy.targetKind == "new"
+    assert legacy.sessionId == ""
+    assert len(legacy.deliveries) == 1
+    assert legacy.deliveries[0].prompt is None

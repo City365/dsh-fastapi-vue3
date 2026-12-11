@@ -5,23 +5,26 @@
  * `TaskDetail.tsx`, `TaskEditorFields.tsx`, `ScheduleEmptyIllustration.tsx`,
  * `ScheduleRecommendations.tsx`, and `RecommendationArtwork.tsx`.
  */
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { storeToRefs } from 'pinia'
 import {
   clearEndedSchedules,
   createSchedule,
   deleteSchedule,
+  listScheduleDeliveries,
   listSchedules,
+  runScheduleNow,
   updateSchedule,
+  type ScheduleDelivery,
   type ScheduleRecord,
+  type ScheduleTargetKind,
 } from '@/api/phase6'
 import { useSessionStore } from '@/stores/session'
 import { useWorkspaceStore } from '@/stores/workspace'
 
 type StatusFilter = 'active' | 'paused' | 'ended' | 'all'
 type RepeatMode = 'once' | 'daily' | 'weekdays' | 'weekly' | 'monthly' | 'hourly' | 'minutely' | 'advanced'
-type TargetKind = 'new_once' | 'new'
 
 interface RecommendationItem {
   readonly id:
@@ -201,7 +204,7 @@ const openRuleMenu = ref<'target' | 'cwd' | 'repeat' | 'zone' | null>(null)
 // Editor form state (1:1 port of TaskEditorFields.tsx)
 const formTitle = ref('')
 const formPrompt = ref('')
-const formTarget = ref<TargetKind>('new_once')
+const formTarget = ref<ScheduleTargetKind>('new_once')
 const formCwd = ref('')
 const formRepeat = ref<RepeatMode>('once')
 const formDate = ref(defaultDateStr())
@@ -215,6 +218,23 @@ const formZone = ref(systemTimeZoneLabel())
 const saving = ref(false)
 const saveError = ref<string | null>(null)
 const actionBusyId = ref<string | null>(null)
+const now = ref(Date.now())
+let clock: number | undefined
+const deliveries = ref<ScheduleDelivery[]>([])
+const historyBefore = ref<number | null>(null)
+const historyTruncated = ref(false)
+const historyLoading = ref(false)
+const historyError = ref<string | null>(null)
+const historyRetryBefore = ref<number | null>(null)
+let historyRequest: AbortController | undefined
+let initialTiming = ''
+
+function timingSignature(): string {
+  return JSON.stringify([
+    formRepeat.value, formDate.value, formTime.value, formWeekdays.value,
+    formMonthDay.value, formInterval.value, formCustomCron.value, formZone.value,
+  ])
+}
 
 const zoneOptions = computed(() => {
   const sys = systemTimeZoneLabel()
@@ -287,7 +307,24 @@ const filteredRows = computed(() => {
 
 const selectedRecord = computed(() => records.value.find((r) => r.id === selectedId.value) ?? null)
 const hasDetails = computed(() => selectedRecord.value !== null || createPanelOpen.value)
-const canSubmit = computed(() => formTitle.value.trim() !== '' && formPrompt.value.trim() !== '' && !saving.value)
+const canSubmit = computed(() =>
+  formTitle.value.trim() !== '' && formPrompt.value.trim() !== '' && !saving.value && !actionBusyId.value,
+)
+const runCooldownUntil = computed(() => (selectedRecord.value?.lastRunAt ?? 0) + 60_000)
+const runCoolingDown = computed(() => now.value < runCooldownUntil.value)
+const targetSessionId = computed(() =>
+  (selectedRecord.value?.targetKind === 'new'
+    ? selectedRecord.value.lastDelivery?.targetSessionId
+    : selectedRecord.value?.sessionId) || '',
+)
+const editorDirty = computed(() => {
+  const record = selectedRecord.value
+  return record !== null && (
+    formTitle.value.trim() !== (record.title ?? '') || formPrompt.value.trim() !== record.prompt ||
+    formCwd.value.trim() !== (record.cwd ?? '') || formTarget.value !== record.targetKind ||
+    timingSignature() !== initialTiming
+  )
+})
 
 const showRecommendations = computed(
   () =>
@@ -427,7 +464,9 @@ function selectRow(rec: ScheduleRecord): void {
   formTitle.value = rec.title ?? ''
   formPrompt.value = rec.prompt
   formCwd.value = rec.cwd ?? ''
+  formTarget.value = rec.targetKind
   hydrateTimingFromRecord(rec)
+  initialTiming = timingSignature()
 }
 
 function closeDetails(): void {
@@ -445,7 +484,8 @@ function toggleWeekday(day: number): void {
 }
 
 const targetLabel = computed(() =>
-  formTarget.value === 'new' ? '每次新建独立会话' : '新建会话并复用',
+  formTarget.value === 'session' ? '当前关联会话'
+    : formTarget.value === 'new' ? '每次新建独立会话' : '新建会话并复用',
 )
 
 const cwdLabel = computed(
@@ -467,7 +507,7 @@ async function startChatCreate(): Promise<void> {
 
 async function submitForm(): Promise<void> {
   if (!canSubmit.value) return
-  const timing = buildTimingPayload()
+  const timing = createPanelOpen.value || timingSignature() !== initialTiming ? buildTimingPayload() : {}
   if ('error' in timing) {
     saveError.value = timing.error
     return
@@ -480,25 +520,85 @@ async function submitForm(): Promise<void> {
       title: formTitle.value.trim(),
       prompt: formPrompt.value.trim(),
       cwd: formCwd.value.trim() || null,
+      targetKind: formTarget.value,
       ...timing,
     }
     if (createPanelOpen.value) {
       const created = await createSchedule(payload)
       records.value = [...records.value, created]
       createPanelOpen.value = false
-      selectedId.value = created.id
+      selectRow(created)
       if (statusFilter.value === 'paused' || statusFilter.value === 'ended') {
         statusFilter.value = 'active'
       }
     } else if (selectedRecord.value) {
       const updated = await updateSchedule(selectedRecord.value.id, payload)
       records.value = records.value.map((r) => (r.id === updated.id ? updated : r))
+      if (selectedId.value === updated.id) selectRow(updated)
     }
   } catch (err) {
     saveError.value = err instanceof Error ? err.message : '保存失败'
   } finally {
     saving.value = false
   }
+}
+
+async function loadHistory(before: number | null = null): Promise<void> {
+  const id = selectedId.value
+  if (!id) return
+
+  historyRequest?.abort()
+  const request = new AbortController()
+  historyRequest = request
+  historyLoading.value = true
+  historyError.value = null
+  historyRetryBefore.value = before
+  try {
+    const page = await listScheduleDeliveries(id, before, request.signal)
+    if (request.signal.aborted || selectedId.value !== id || detailTab.value !== 'records') return
+    deliveries.value = before === null ? page.deliveries : [...deliveries.value, ...page.deliveries]
+    historyBefore.value = page.nextBefore
+    historyTruncated.value = page.historyTruncated
+  } catch (err) {
+    if (!request.signal.aborted) historyError.value = err instanceof Error ? err.message : '加载投递记录失败'
+  } finally {
+    if (historyRequest === request) historyLoading.value = false
+  }
+}
+
+watch([selectedId, detailTab], ([id, tab]) => {
+  historyRequest?.abort()
+  deliveries.value = []
+  historyBefore.value = null
+  historyTruncated.value = false
+  historyLoading.value = false
+  historyError.value = null
+  if (id && tab === 'records') void loadHistory()
+})
+
+async function handleRunNow(rec: ScheduleRecord): Promise<void> {
+  if (actionBusyId.value || saving.value || editorDirty.value || runCoolingDown.value) return
+  actionBusyId.value = rec.id
+  saveError.value = null
+  try {
+    const updated = await runScheduleNow(rec.id)
+    records.value = records.value.map((r) => (r.id === updated.id ? updated : r))
+    if (selectedId.value === rec.id) {
+      if (detailTab.value === 'records') await loadHistory()
+      else detailTab.value = 'records'
+    }
+  } catch (err) {
+    if (selectedId.value === rec.id) saveError.value = err instanceof Error ? err.message : '投递失败'
+  } finally {
+    actionBusyId.value = null
+  }
+}
+
+async function openDeliverySession(id: string): Promise<void> {
+  if (!id) return
+  await sessionStore.openSession(id)
+  if (sessionStore.sessionId === id) await router.push('/')
+  else saveError.value = '投递会话已不可用。'
 }
 
 async function togglePause(rec: ScheduleRecord): Promise<void> {
@@ -563,11 +663,14 @@ function onKeyDown(event: KeyboardEvent): void {
 
 onMounted(() => {
   void load()
+  clock = window.setInterval(() => { now.value = Date.now() }, 1000)
   window.addEventListener('pointerdown', onDocPointerDown, true)
   window.addEventListener('keydown', onKeyDown)
 })
 
 onBeforeUnmount(() => {
+  historyRequest?.abort()
+  window.clearInterval(clock)
   window.removeEventListener('pointerdown', onDocPointerDown, true)
   window.removeEventListener('keydown', onKeyDown)
 })
@@ -785,6 +888,16 @@ onBeforeUnmount(() => {
         </div>
         <div class="am-detail-actions">
           <button
+            v-if="selectedRecord"
+            type="button"
+            class="am-btn-outline"
+            :disabled="Boolean(actionBusyId) || saving || editorDirty || runCoolingDown"
+            :title="runCoolingDown ? `可在 ${new Date(runCooldownUntil).toLocaleTimeString()} 后再次投递` : editorDirty ? '请先保存修改' : undefined"
+            @click="handleRunNow(selectedRecord)"
+          >
+            立即执行
+          </button>
+          <button
             v-if="selectedRecord && mapRecordStatus(selectedRecord) !== 'ended'"
             type="button"
             class="am-btn-outline"
@@ -839,6 +952,17 @@ onBeforeUnmount(() => {
                 </svg>
               </button>
               <div v-if="openRuleMenu === 'target'" class="am-dd-menu" role="menu">
+                <button
+                  v-if="selectedRecord?.targetKind === 'session'"
+                  type="button"
+                  class="am-dd-item"
+                  :class="{ 'is-active': formTarget === 'session' }"
+                  role="menuitem"
+                  @click="formTarget = 'session'; openRuleMenu = null"
+                >
+                  <span>当前关联会话</span>
+                  <span v-if="formTarget === 'session'">✓</span>
+                </button>
                 <button
                   type="button"
                   class="am-dd-item"
@@ -1015,30 +1139,59 @@ onBeforeUnmount(() => {
           <input v-model="formCustomCron" type="text" class="am-input am-mono" placeholder="0 9 * * 1-5" />
         </label>
 
-        <p v-if="saveError" class="am-save-error" role="alert">{{ saveError }}</p>
+        <div v-if="selectedRecord" class="am-rule-row">
+          <span class="am-rule-label">{{ selectedRecord.targetKind === 'new' ? '最近运行会话' : '关联会话' }}</span>
+          <button v-if="targetSessionId" type="button" class="am-btn-outline" @click="openDeliverySession(targetSessionId)">
+            打开会话
+          </button>
+          <span v-else>待创建</span>
+        </div>
       </div>
 
       <!-- Delivery Records Tab for Existing Tasks -->
       <div v-else class="am-detail-scroll">
-        <div v-if="(selectedRecord?.runCount ?? 0) === 0" class="am-empty" style="padding: 40px 16px">
-          <p>暂无运行记录</p>
+        <div class="am-rule-row">
+          <p>记录显示指令已投递到会话。</p>
+          <button type="button" class="am-btn-outline" :disabled="historyLoading" @click="loadHistory()">
+            刷新记录
+          </button>
         </div>
-        <div v-else class="am-rule-card">
-          <div class="am-rule-row">
-            <span class="am-rule-label">累计运行次数</span>
-            <span>{{ selectedRecord?.runCount }} 次</span>
-          </div>
-          <div class="am-rule-row">
-            <span class="am-rule-label">最近运行时间</span>
-            <span>{{ formatNextRun(selectedRecord?.lastRunAt) }}</span>
-          </div>
-          <div class="am-rule-row">
-            <span class="am-rule-label">下次计划运行</span>
-            <span>{{ formatNextRun(selectedRecord?.nextRunAt) }}</span>
-          </div>
+        <p v-if="historyLoading" role="status">正在加载投递记录…</p>
+        <div v-if="historyError" role="alert">
+          <p>{{ historyError }}</p>
+          <button type="button" class="am-btn-outline" @click="loadHistory(historyRetryBefore)">
+            重试
+          </button>
         </div>
+        <p v-else-if="!historyLoading && !deliveries.length">暂无运行记录</p>
+        <div v-for="delivery in deliveries" :key="delivery.messageId || delivery.deliveredAt" class="am-rule-card am-delivery-record">
+          <div class="am-rule-row">
+            <time>{{ new Date(delivery.deliveredAt).toLocaleString() }}</time>
+            <button
+              type="button"
+              class="am-btn-outline"
+              :disabled="!delivery.targetSessionId"
+              @click="openDeliverySession(delivery.targetSessionId)"
+            >
+              打开投递会话
+            </button>
+          </div>
+          <p v-if="delivery.prompt" class="am-delivery-prompt">{{ delivery.prompt }}</p>
+          <p v-else>未保存本次指令</p>
+        </div>
+        <button
+          v-if="historyBefore !== null && !historyError"
+          type="button"
+          class="am-btn-outline"
+          :disabled="historyLoading"
+          @click="loadHistory(historyBefore)"
+        >
+          加载更多
+        </button>
+        <p v-if="historyBefore === null && historyTruncated && deliveries.length">更早的投递记录已清理。</p>
       </div>
 
+      <p v-if="saveError" role="alert" class="am-save-error">{{ saveError }}</p>
       <footer v-if="detailTab === 'rule' || createPanelOpen" class="am-detail-footer">
         <button type="button" class="am-btn-ghost" @click="closeDetails">放弃</button>
         <button type="button" class="am-btn-primary" :disabled="!canSubmit" @click="submitForm">
@@ -1829,4 +1982,6 @@ onBeforeUnmount(() => {
   padding: 16px 24px;
   border-top: 0.5px solid var(--dsw-alias-border-l4, var(--border-subtle));
 }
+.am-delivery-record { margin-block: 10px; padding: 10px 12px; }
+.am-delivery-prompt { white-space: pre-wrap; overflow-wrap: anywhere; margin-block: 6px; }
 </style>
