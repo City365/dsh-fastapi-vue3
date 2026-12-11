@@ -22,6 +22,7 @@ import importlib
 import inspect
 import json
 import logging
+import sys
 import os
 import pkgutil
 from dataclasses import dataclass
@@ -43,6 +44,7 @@ from dsh.contracts import (
 from dsh.attachment import AttachmentStore
 from dsh.commands import SlashCommandRegistry
 from dsh.core.agent_loop import AgentLoop, LoopCompaction, LoopConfig
+from dsh.core.inbox import replay_inbox
 from dsh.core.fork import completed_turn_prefix, fork_session as _fork_session
 from dsh.core.repair import repair_open_turn
 from dsh.core.session import Session, SessionStore
@@ -2170,6 +2172,20 @@ class AppState:
         self._pending[session_id] = True
         self.start_turn(session_id, agent)
         return self.next_turn(session_id)
+
+    def recover_scheduled_inboxes(self) -> None:
+        """Wake persisted scheduled deliveries while leaving manual input parked."""
+        for summary in self.store.list(limit=sys.maxsize):
+            try:
+                header, events, _ = self.store.read_cold_log(summary.id)
+                if header.origin == "subagent":
+                    continue
+                queues, claims = replay_inbox(events)
+                if any(message.source.kind == "schedule"
+                       for message in (*queues["next-turn"], *queues["next-step"], *claims)):
+                    self.start_turn(summary.id)
+            except Exception:  # noqa: BLE001 - one unreadable session must not prevent startup
+                logger.warning("could not recover scheduled inbox for %s", summary.id, exc_info=True)
 
     def next_turn(self, session_id: str) -> int:
         """Predict the turn index the next queued prompt will run in.

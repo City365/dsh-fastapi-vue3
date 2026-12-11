@@ -146,8 +146,13 @@ class Inbox:
         self._claim_discarded = False
         self._on_discarded = on_discarded
         self._insert_listeners: list[Any] = []
+        self._parked: set[str] = set()
         if session is not None and hasattr(session, "events"):
             self.restore_claims(restore)
+            self._parked.update(
+                message.id for messages in self._queues.values() for message in messages
+                if message.source.kind != "schedule"
+            )
 
     def subscribe_inserted(self, listener: Any) -> Any:
         """Subscribe to inbox insertions (``(target, message)``); returns a disposer."""
@@ -193,6 +198,17 @@ class Inbox:
         :returns: ``True`` when a pending message remains.
         """
         return bool(self._queues["next-turn"] or self._queues["next-step"])
+
+    def wake_parked(self) -> None:
+        """Release restored input after an explicit user send."""
+        self._parked.clear()
+
+    def can_claim(self, target: InboxTarget) -> bool:
+        return any(message.id not in self._parked for message in self._queues[target])
+
+    @property
+    def has_runnable(self) -> bool:
+        return any(self.can_claim(target) for target in _TARGETS)
 
     @property
     def claimed(self) -> list[UserMessage]:
@@ -334,9 +350,23 @@ class Inbox:
         :returns: next-step input followed by the queued turn, when requested.
         """
         self._claim_discarded = False
-        claimed = self._splice("next-step", 0, len(self._queues["next-step"]), [])
-        if target == "next-turn" and self._queues["next-turn"]:
-            claimed.extend(self._splice("next-turn", 0, 1, []))
+        if not self._parked:
+            claimed = self._splice("next-step", 0, len(self._queues["next-step"]), [])
+            if target == "next-turn" and self._queues["next-turn"]:
+                claimed.extend(self._splice("next-turn", 0, 1, []))
+        else:
+            claimed = []
+            for pending in _TARGETS[::-1]:
+                if pending == "next-turn" and target != "next-turn":
+                    continue
+                index = 0
+                while index < len(self._queues[pending]):
+                    if self._queues[pending][index].id in self._parked:
+                        index += 1
+                        continue
+                    claimed.extend(self._splice(pending, index, 1, []))
+                    if pending == "next-turn":
+                        break
         self._claim_pending = claimed
         return list(claimed)
 

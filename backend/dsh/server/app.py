@@ -213,6 +213,7 @@ def _lifespan(state: AppState) -> Callable[[FastAPI], Any]:
 
     @contextlib.asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        state.recover_scheduled_inboxes()
         state.schedules.start_all()
         try:
             yield

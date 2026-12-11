@@ -368,6 +368,8 @@ class Agent:
             source = getattr(message, "source", None)
             if getattr(source, "kind", None) == "user" and getattr(source, "producer", None) != "repeat-tool-reminder":
                 self._repeat_guard.reset(self.session.id)
+        if message.source.kind == "user":
+            self.inbox.wake_parked()
         self.inbox.append("next-turn", message)
 
     def enqueue_step(self, message: UserMessage) -> None:
@@ -375,6 +377,8 @@ class Agent:
 
         :param message: message to merge into the next step.
         """
+        if message.source.kind == "user":
+            self.inbox.wake_parked()
         self.inbox.append("next-step", message)
 
     # -- frames -----------------------------------------------------------
@@ -476,7 +480,7 @@ class Agent:
                 return await result
             return result
         finally:
-            should_wake = self._wake_requested and self.inbox.has_pending and not maintenance_abort.is_set()
+            should_wake = self._wake_requested and self.inbox.has_runnable and not maintenance_abort.is_set()
             self._maintenance_abort = None
             self._wake_requested = False
             self._status = AgentStatus.idle
@@ -513,7 +517,7 @@ class Agent:
         self._status = AgentStatus.running
         self._emit_status()
         try:
-            while self.inbox.has_pending and not self._abort.is_set():
+            while self.inbox.has_runnable and not self._abort.is_set():
                 await self._run_turn()
         finally:
             self._status = AgentStatus.cancelled if self._cancelled else AgentStatus.idle
@@ -651,10 +655,10 @@ class Agent:
                 finally:
                     self.session.append("step/end", StepEndData(turn=turn, step=step))
                 self._check_aborted()
-                if turn_ends is not None and not self.inbox.next_step:
+                if turn_ends is not None and not self.inbox.can_claim("next-step"):
                     await self._dispatch_turn_stopping(turn)
                     self._check_aborted()
-                if turn_ends is not None and not self.inbox.next_step:
+                if turn_ends is not None and not self.inbox.can_claim("next-step"):
                     break
                 target = "next-step"
             reason = turn_ends if turn_ends is not None else CompletedTurnEnd()
