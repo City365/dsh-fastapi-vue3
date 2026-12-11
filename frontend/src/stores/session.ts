@@ -16,6 +16,7 @@ import {
   exportSessionJsonl,
   forkSession,
   getContextReport,
+  getEvents,
   getEventsBefore,
   getSnapshot,
   getUsageReport,
@@ -164,6 +165,9 @@ export const useSessionStore = defineStore('session', () => {
   const usageError = ref<string | null>(null)
   const compact = reactive<CompactState>({ busy: false, error: null, lastCompactionId: null })
 
+  let openRequestSeq = 0
+  let resyncInFlight = false
+  let resyncPending = false
   let connection: SessionConnection | null = null
   let liveClearTimer: ReturnType<typeof setTimeout> | null = null
   /** Message identities already merged, so a reconnect replay never duplicates rows. */
@@ -600,6 +604,9 @@ export const useSessionStore = defineStore('session', () => {
   // -------------------------------------------------------------------------
 
   function disconnect(): void {
+    openRequestSeq += 1
+    resyncInFlight = false
+    resyncPending = false
     queuedMessages.value = []
     connection?.close()
     connection = null
@@ -670,6 +677,9 @@ export const useSessionStore = defineStore('session', () => {
   /** Load one session and attach its live stream. */
   async function openSession(id: string): Promise<void> {
     if (sessionId.value !== id) disconnect()
+    const requestSeq = ++openRequestSeq
+    resyncInFlight = false
+    resyncPending = false
     sessionId.value = id
     loading.value = true
     loadError.value = null
@@ -681,18 +691,19 @@ export const useSessionStore = defineStore('session', () => {
     pendingUser.value = null
     try {
       const loaded = await getSnapshot(id)
-      if (sessionId.value !== id) return
+      if (requestSeq !== openRequestSeq || sessionId.value !== id) return
       applySnapshot(loaded)
     } catch (cause) {
-      if (sessionId.value !== id) return
+      if (requestSeq !== openRequestSeq || sessionId.value !== id) return
       if (cause instanceof ApiError && cause.status === 404) {
+        loading.value = false
         startDraftSession()
         return
       }
       loadError.value = cause instanceof Error ? cause.message : String(cause)
       return
     } finally {
-      if (sessionId.value === id || sessionId.value === null) loading.value = false
+      if (requestSeq === openRequestSeq) loading.value = false
     }
     connect()
     void refreshInsights()
@@ -702,12 +713,14 @@ export const useSessionStore = defineStore('session', () => {
     const id = sessionId.value
     if (id === null) return
     connection?.close()
-    connection = new SessionConnection(id, {
+    const activeConnection = new SessionConnection(id, {
       onState(state, detail) {
+        if (connection !== activeConnection || sessionId.value !== id) return
         connectionState.value = state
         connectionDetail.value = detail ?? null
       },
       onFrame(frame) {
+        if (connection !== activeConnection || sessionId.value !== id) return
         switch (frame.type) {
           case 'snapshot':
             if (frame.payload?.header?.id !== sessionId.value) return
@@ -741,7 +754,8 @@ export const useSessionStore = defineStore('session', () => {
         }
       },
     })
-    connection.connect()
+    connection = activeConnection
+    activeConnection.connect()
   }
 
   function retryConnection(): void {
@@ -750,8 +764,91 @@ export const useSessionStore = defineStore('session', () => {
     connect()
   }
 
+  /**
+   * Recover from a sequence-number gap or server resync request without
+   * silently continuing over missing durable events.
+   */
+  async function resyncSessionEvents(forceSnapshot = false): Promise<void> {
+    const id = sessionId.value
+    if (id === null) return
+    const reqSeq = openRequestSeq
+    if (resyncInFlight) {
+      resyncPending = true
+      return
+    }
+    resyncInFlight = true
+    let needSnapshot = forceSnapshot
+    try {
+      while (true) {
+        resyncPending = false
+        if (reqSeq !== openRequestSeq || sessionId.value !== id) return
+        if (!needSnapshot && events.value.length > 0) {
+          const afterSeq = lastSeq.value
+          try {
+            const missed = await getEvents(id, afterSeq)
+            if (reqSeq !== openRequestSeq || sessionId.value !== id) return
+            let expected = afterSeq + 1
+            let contiguous = missed.length > 0
+            for (const item of missed) {
+              if (item.seq !== expected) {
+                contiguous = false
+                break
+              }
+              expected += 1
+            }
+            if (contiguous) {
+              for (const item of missed) {
+                commitEvent(item)
+              }
+              loadError.value = null
+            } else {
+              needSnapshot = true
+            }
+          } catch {
+            if (reqSeq !== openRequestSeq || sessionId.value !== id) return
+            needSnapshot = true
+          }
+        }
+        if (needSnapshot) {
+          needSnapshot = false
+          try {
+            const fresh = await getSnapshot(id)
+            if (reqSeq !== openRequestSeq || sessionId.value !== id) return
+            if (fresh.header.id !== id || (fresh.events.at(-1)?.seq ?? -1) < lastSeq.value) return
+            applySnapshot(fresh)
+            loadError.value = null
+          } catch (cause) {
+            if (reqSeq !== openRequestSeq || sessionId.value !== id) return
+            loadError.value = `事件流发生断号，补拉快照失败：${cause instanceof Error ? cause.message : String(cause)}`
+            return
+          }
+        }
+        if (!resyncPending) break
+      }
+    } finally {
+      if (reqSeq === openRequestSeq) {
+        resyncInFlight = false
+      }
+    }
+  }
+
   /** Merge one pushed event into the log and its message projection. */
   function appendEvent(event: SessionEvent): void {
+    if (events.value.some((existing) => existing.seq === event.seq)) return
+    const expectedSeq = lastSeq.value + 1
+    if (events.value.length > 0 && event.seq > expectedSeq) {
+      // Never silently skip missing durable events; pull the gap from the backend log.
+      void resyncSessionEvents(false)
+      return
+    }
+    if (events.value.length === 0 && event.seq > 0) {
+      void resyncSessionEvents(true)
+      return
+    }
+    commitEvent(event)
+  }
+
+  function commitEvent(event: SessionEvent): void {
     if (events.value.some((existing) => existing.seq === event.seq)) return
     events.value = [...events.value, event]
     mergeEventMessage(event)

@@ -27,6 +27,7 @@ Frame ordering guarantees that a client may rely on:
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import contextlib
 import logging
 from typing import Any
@@ -47,7 +48,7 @@ HEARTBEAT_SECONDS = 25.0
 """Idle interval after which the server sends an unsolicited ``ping``."""
 
 STREAM_QUEUE_LIMIT = 1024
-"""Bound on frames buffered for a slow client before newer frames are dropped."""
+"""Bound on ephemeral (non-durable) frames buffered for a slow client."""
 
 
 def _state_of(websocket: WebSocket) -> AppState | None:
@@ -60,29 +61,41 @@ def _state_of(websocket: WebSocket) -> AppState | None:
     return holder if isinstance(holder, AppState) else None
 
 
-def _queue(outbound: asyncio.Queue[dict[str, Any] | None], frame: dict[str, Any]) -> None:
-    """Buffer one downlink frame without blocking the producer.
+def _push_ephemeral(
+    ephemeral: deque[tuple[int, dict[str, Any]]],
+    wakeup: asyncio.Event,
+    frame: dict[str, Any],
+    *, after_seq: int = -1,
+) -> None:
+    """Buffer one ephemeral/control frame without blocking the producer.
 
-    :param outbound: the socket's outbound queue.
-    :param frame: the frame to send.
+    Durable session events are streamed directly from the session log by
+    sequence cursor and are never queued here or dropped.
     """
-    try:
-        outbound.put_nowait(frame)
-    except asyncio.QueueFull:
-        logger.warning("stream queue is full; dropping a %s frame", frame.get("type"))
+    if ephemeral and ephemeral[0][1]["type"] == "reconnect":
+        return
+    if len(ephemeral) >= STREAM_QUEUE_LIMIT:
+        # Reconnect to a fresh snapshot rather than rendering an incomplete stream.
+        ephemeral.clear()
+        ephemeral.append((-1, {"type": "reconnect"}))
+    else:
+        ephemeral.append((after_seq, frame))
+    wakeup.set()
 
 
-def _on_agent_frame(outbound: asyncio.Queue[dict[str, Any] | None], frame: dict[str, Any]) -> None:
-    """Translate one live agent frame into a wire frame.
-
-    :param outbound: the socket's outbound queue.
-    :param frame: ``agent/status`` or ``agent/assistant-stream`` from the agent.
-    """
+def _on_agent_frame(
+    ephemeral: deque[tuple[int, dict[str, Any]]],
+    wakeup: asyncio.Event,
+    frame: dict[str, Any],
+    after_seq: int,
+) -> None:
+    """Translate one live agent frame into a wire frame."""
     frame_type = frame.get("type")
     if frame_type == "agent/status":
         status = frame.get("status")
-        _queue(
-            outbound,
+        _push_ephemeral(
+            ephemeral,
+            wakeup,
             {
                 "type": "status",
                 "status": {
@@ -91,114 +104,139 @@ def _on_agent_frame(outbound: asyncio.Queue[dict[str, Any] | None], frame: dict[
                     "state": status if isinstance(status, str) else "idle",
                 },
             },
+            after_seq=after_seq,
         )
     elif frame_type == "agent/queue":
-        _queue(outbound, {"type": "queue", "messages": dump_any(frame["messages"])})
+        _push_ephemeral(ephemeral, wakeup, {"type": "queue", "messages": dump_any(frame["messages"])}, after_seq=after_seq)
     elif frame_type == "agent/assistant-stream":
         payload = frame.get("frame")
         if isinstance(payload, dict):
-            _queue(outbound, {"type": "stream", "frame": dump_any(payload)})
+            _push_ephemeral(ephemeral, wakeup, {"type": "stream", "frame": dump_any(payload)}, after_seq=after_seq)
 
 
 async def _reject(websocket: WebSocket, code: str, message: str, close_code: int) -> None:
-    """Send one error frame and close the socket.
-
-    :param websocket: the open connection.
-    :param code: stable error code.
-    :param message: human-readable failure text.
-    :param close_code: WebSocket close code.
-    """
+    """Send one error frame and close the socket."""
     with contextlib.suppress(Exception):
         await websocket.send_json({"type": "error", "error": {"code": code, "message": message}})
     with contextlib.suppress(Exception):
         await websocket.close(code=close_code)
 
 
-async def _writer(websocket: WebSocket, outbound: asyncio.Queue[dict[str, Any] | None]) -> None:
-    """Drain the outbound queue onto the socket.
+def _event_at(session: Any, seq: int) -> Any | None:
+    getter = getattr(session, "event_at", None)
+    if callable(getter):
+        return getter(seq)
+    for ev in getattr(session, "events", ()):
+        if getattr(ev, "seq", None) == seq:
+            return ev
+    return None
 
-    :param websocket: the open connection.
-    :param outbound: the socket's outbound queue; ``None`` ends the writer.
-    """
+
+async def _writer(
+    websocket: WebSocket,
+    session: Any,
+    snapshot: dict[str, Any],
+    initial_cursor: int,
+    ephemeral: deque[tuple[int, dict[str, Any]]],
+    wakeup: asyncio.Event,
+    closed: asyncio.Event,
+) -> None:
+    """Drain initial snapshot, ephemeral frames, and durable session events in strict order."""
+    await websocket.send_json(snapshot)
+    cursor = initial_cursor
     while True:
-        frame = await outbound.get()
-        if frame is None:
+        if ephemeral and ephemeral[0][0] <= cursor:
+            _, frame = ephemeral.popleft()
+            if frame["type"] == "reconnect":
+                return
+            await websocket.send_json(frame)
+            continue
+        next_seq = cursor + 1
+        event = _event_at(session, next_seq)
+        if event is not None:
+            await websocket.send_json({"type": "event", "event": dump_any(event)})
+            cursor = next_seq
+            continue
+        if closed.is_set() or session.last_seq > cursor:
             return
-        await websocket.send_json(frame)
+        wakeup.clear()
+        if ephemeral or getattr(session, "last_seq", -1) > cursor or closed.is_set():
+            continue
+        await wakeup.wait()
 
 
 async def _reader(
     websocket: WebSocket,
     state: AppState,
     session_id: str,
-    outbound: asyncio.Queue[dict[str, Any] | None],
+    ephemeral: deque[tuple[int, dict[str, Any]]],
+    wakeup: asyncio.Event,
+    closed: asyncio.Event,
 ) -> None:
-    """Apply client messages until the peer disconnects.
-
-    :param websocket: the open connection.
-    :param state: the application state.
-    :param session_id: session this socket is bound to.
-    :param outbound: the socket's outbound queue, used for failures and pongs.
-    """
-    while True:
-        try:
-            raw = await websocket.receive_text()
-        except (WebSocketDisconnect, RuntimeError):
-            return
-        try:
-            frame = schemas.parse_client_frame(raw)
-        except HarnessError as error:
-            _queue(outbound, {"type": "error", "error": {"code": error.code, "message": error.message}})
-            continue
-        if isinstance(frame, schemas.ClientMessageFrame):
-            if not frame.text.strip():
-                _queue(
-                    outbound,
-                    {
-                        "type": "error",
-                        "error": {
-                            "code": "INVALID_MESSAGE",
-                            "message": "message text must contain visible characters",
-                        },
-                    },
+    """Apply client messages until the peer disconnects."""
+    try:
+        while True:
+            try:
+                raw = await websocket.receive_text()
+            except (WebSocketDisconnect, RuntimeError):
+                return
+            try:
+                frame = schemas.parse_client_frame(raw)
+            except HarnessError as error:
+                _push_ephemeral(
+                    ephemeral,
+                    wakeup,
+                    {"type": "error", "error": {"code": error.code, "message": error.message}},
                 )
                 continue
-            try:
-                state.enqueue(session_id, create_user_message([TextBlock(text=frame.text)]))
-            except HarnessError as error:
-                _queue(
-                    outbound,
-                    {"type": "error", "error": {"code": error.code, "message": error.message}},
-                )
-        elif isinstance(frame, schemas.ClientInterruptFrame):
-            try:
-                state.interrupt(session_id)
-            except HarnessError as error:
-                _queue(
-                    outbound,
-                    {"type": "error", "error": {"code": error.code, "message": error.message}},
-                )
-        elif isinstance(frame, schemas.ClientPingFrame):
-            _queue(outbound, {"type": "pong"})
+            if isinstance(frame, schemas.ClientMessageFrame):
+                if not frame.text.strip():
+                    _push_ephemeral(
+                        ephemeral,
+                        wakeup,
+                        {
+                            "type": "error",
+                            "error": {
+                                "code": "INVALID_MESSAGE",
+                                "message": "message text must contain visible characters",
+                            },
+                        },
+                    )
+                    continue
+                try:
+                    state.enqueue(session_id, create_user_message([TextBlock(text=frame.text)]))
+                except HarnessError as error:
+                    _push_ephemeral(
+                        ephemeral,
+                        wakeup,
+                        {"type": "error", "error": {"code": error.code, "message": error.message}},
+                    )
+            elif isinstance(frame, schemas.ClientInterruptFrame):
+                try:
+                    state.interrupt(session_id)
+                except HarnessError as error:
+                    _push_ephemeral(
+                        ephemeral,
+                        wakeup,
+                        {"type": "error", "error": {"code": error.code, "message": error.message}},
+                    )
+            elif isinstance(frame, schemas.ClientPingFrame):
+                _push_ephemeral(ephemeral, wakeup, {"type": "pong"})
+    finally:
+        closed.set()
+        wakeup.set()
 
 
-async def _heartbeat(outbound: asyncio.Queue[dict[str, Any] | None]) -> None:
-    """Send an unsolicited ``ping`` on an idle cadence.
-
-    :param outbound: the socket's outbound queue.
-    """
+async def _heartbeat(ephemeral: deque[tuple[int, dict[str, Any]]], wakeup: asyncio.Event) -> None:
+    """Send an unsolicited ``ping`` on an idle cadence."""
     while True:
         await asyncio.sleep(HEARTBEAT_SECONDS)
-        _queue(outbound, {"type": "ping"})
+        _push_ephemeral(ephemeral, wakeup, {"type": "ping"})
 
 
 @router.websocket("/api/sessions/{session_id}/stream")
 async def session_stream(websocket: WebSocket, session_id: str) -> None:
-    """Stream one session's state, durable events, and live assistant frames.
-
-    :param websocket: the connection offered by the server.
-    :param session_id: session this socket is bound to.
-    """
+    """Stream one session's state, durable events, and live assistant frames."""
     auth = getattr(websocket.app.state, "auth", None)
     if auth is not None and not auth.is_ws_authenticated(websocket):
         await websocket.close(code=4401)
@@ -214,43 +252,53 @@ async def session_stream(websocket: WebSocket, session_id: str) -> None:
         await _reject(websocket, error.code, error.message, 4404)
         return
 
-    outbound: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(maxsize=STREAM_QUEUE_LIMIT)
-    unsubscribe_agent = None
+    ephemeral: deque[tuple[int, dict[str, Any]]] = deque()
+    wakeup = asyncio.Event()
+    closed = asyncio.Event()
+
     try:
         agent = state.agent_for(session_id)
     except HarnessError as error:
         await _reject(websocket, error.code, error.message, 4404)
         return
-    snapshot = {"type": "snapshot", "payload": state.snapshot(session_id)}
-    unsubscribe_events = session.subscribe(
-        lambda event: _queue(outbound, {"type": "event", "event": dump_any(event)})
-    )
-    prefix = getattr(agent, "active_stream_frames", None)
-    if callable(prefix):
-        snapshot["streamPrefix"] = prefix()
-    snapshot["queuedMessages"] = dump_any(getattr(getattr(agent, "inbox", None), "next_turn", []))
-    _queue(outbound, snapshot)
+    snapshot = {
+        "type": "snapshot",
+        "payload": state.snapshot(session_id),
+        "streamPrefix": agent.active_stream_frames(),
+        "queuedMessages": dump_any(agent.inbox.next_turn),
+    }
+    initial_cursor = session.last_seq
+    unsubscribe_events = session.subscribe(lambda _event: wakeup.set())
+    unsubscribe_agent = None
     subscribe = getattr(agent, "subscribe", None)
     if callable(subscribe):
-        unsubscribe_agent = subscribe(lambda frame: _on_agent_frame(outbound, frame))
+        unsubscribe_agent = subscribe(lambda frame: _on_agent_frame(ephemeral, wakeup, frame, session.last_seq))
 
     unsubscribe_permissions = None
     perms = getattr(state, "permissions", None)
     if perms is not None and callable(getattr(perms, "subscribe", None)):
         def _on_perm_event(evt: dict[str, Any]) -> None:
             if evt.get("sessionId") == session_id:
-                _queue(outbound, {"type": "interaction", "event": dump_any(evt)})
+                _push_ephemeral(ephemeral, wakeup, {"type": "interaction", "event": dump_any(evt)})
 
         unsubscribe_permissions = perms.subscribe(_on_perm_event)
 
     tasks = {
-        asyncio.create_task(_writer(websocket, outbound), name="dsh-ws-writer"),
-        asyncio.create_task(_reader(websocket, state, session_id, outbound), name="dsh-ws-reader"),
-        asyncio.create_task(_heartbeat(outbound), name="dsh-ws-heartbeat"),
+        asyncio.create_task(
+            _writer(websocket, session, snapshot, initial_cursor, ephemeral, wakeup, closed),
+            name="dsh-ws-writer",
+        ),
+        asyncio.create_task(
+            _reader(websocket, state, session_id, ephemeral, wakeup, closed),
+            name="dsh-ws-reader",
+        ),
+        asyncio.create_task(_heartbeat(ephemeral, wakeup), name="dsh-ws-heartbeat"),
     }
     try:
         await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
     finally:
+        closed.set()
+        wakeup.set()
         for task in tasks:
             task.cancel()
         for task in tasks:
@@ -264,4 +312,4 @@ async def session_stream(websocket: WebSocket, session_id: str) -> None:
             await websocket.close()
 
 
-__all__ = ["HEARTBEAT_SECONDS", "router", "session_stream"]
+__all__ = ["HEARTBEAT_SECONDS", "STREAM_QUEUE_LIMIT", "router", "session_stream"]
