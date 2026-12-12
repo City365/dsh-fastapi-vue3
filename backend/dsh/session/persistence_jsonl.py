@@ -16,12 +16,16 @@ from __future__ import annotations
 
 import json
 import shutil
+import tempfile
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import replace
+from itertools import chain
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
+
+from pydantic import BaseModel
 
 from dsh.contracts.errors import SessionFormatError, SessionNotFoundError
 from dsh.contracts.events import dumps_event, parse_event
@@ -303,6 +307,7 @@ class JsonlSessionStore:
         model: str = "deepseek-chat",
         title: str | None = None,
         header_meta: dict[str, Any] | None = None,
+        initial_events: Sequence[BaseModel] = (),
     ) -> Session:
         """Create and store a fresh session with a TS-compliant Line-1 header.
 
@@ -310,6 +315,7 @@ class JsonlSessionStore:
         :param model: model identifier shown by the session list.
         :param title: optional display title.
         :param header_meta: additional header fields in camelCase.
+        :param initial_events: a complete event prefix to publish with the header.
         :returns: the created session with its log initialized.
         """
         meta = dict(header_meta or {})
@@ -318,16 +324,27 @@ class JsonlSessionStore:
         session_id = str(uuid.uuid4())
         header = build_session_header(session_id, meta, title=title, clock=self._clock)
         directory = self._dir(session_id)
-        directory.mkdir(parents=True, exist_ok=True)
-        log_path = self._log_path(session_id)
-        header_line = json.dumps(to_ts_header_line(header), ensure_ascii=False, separators=(",", ":"))
-        log_path.write_text(header_line + "\n", encoding="utf-8", newline="\n")
-        session = Session(header)
+        session = Session(header, initial_events)
+        turn_count = sum(event.type == "turn/start" for event in initial_events)
+        # Stage both files outside the listing root. Publish a whole Session
+        # only after validating the prefix and writing its log and metadata.
+        self._root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=self._root.parent, prefix=".session-stage-") as temp:
+            staged = Path(temp) / session_id
+            staged.mkdir()
+            with (staged / _LOG_FILE).open("w", encoding="utf-8", newline="\n") as writer:
+                rows = chain((to_ts_header_line(header),), map(dumps_event, initial_events))
+                for row in rows:
+                    writer.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
+            self._write_meta(session, model=model, turn_count=turn_count,
+                             event_count=len(initial_events), directory=staged)
+            staged.rename(directory)
         self._models[session.id] = model
-        self._turn_counts[session.id] = 0
-        self._write_meta(session, model=model, turn_count=0, event_count=0)
+        self._turn_counts[session.id] = turn_count
         self._attach(session)
         self._sessions[session.id] = session
+        if initial_events:
+            self._backfill_title(session)
         return session
 
     def open(self, session_id: str) -> Session | None:
@@ -474,8 +491,9 @@ class JsonlSessionStore:
         turn_count: int,
         event_count: int,
         updated_at: int | None = None,
+        directory: Path | None = None,
     ) -> None:
-        log_path = self._existing_log_path(session.id)
+        log_path = directory / _LOG_FILE if directory is not None else self._existing_log_path(session.id)
         stat_result = log_path.stat() if log_path is not None and log_path.is_file() else None
         effective_updated = updated_at
         if effective_updated is None:
@@ -493,7 +511,7 @@ class JsonlSessionStore:
         if stat_result is not None:
             record["logMtimeNs"] = stat_result.st_mtime_ns
             record["logSize"] = stat_result.st_size
-        path = self._meta_path(session.id)
+        path = directory / _META_FILE if directory is not None else self._meta_path(session.id)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
@@ -527,19 +545,17 @@ class JsonlSessionStore:
                     header_record = raw
                     continue
                 first_seen = True
+                expected = len(events)
+                if type(raw.get("seq")) is not int or raw["seq"] != expected:
+                    raise SessionFormatError(
+                        f'session "{session_id}" line {number} has seq {raw.get("seq")}; expected {expected}'
+                    )
                 try:
-                    event = parse_event(raw)
+                    events.append(parse_event(raw))
                 except ValueError as error:
                     raise SessionFormatError(
                         f'session "{session_id}" line {number} is invalid: {error}'
                     ) from error
-                expected = len(events)
-                if getattr(event, "seq", None) != expected:
-                    raise SessionFormatError(
-                        f'session "{session_id}" line {number} has seq '
-                        f'{getattr(event, "seq", None)}; expected {expected}'
-                    )
-                events.append(event)
 
         if header_record is None:
             legacy_path = self._legacy_header_path(session_id)

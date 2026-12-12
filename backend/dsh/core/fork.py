@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from dsh.contracts.events import EndSeedData, SURFACE_EVENT_TYPES
+from dsh.contracts.events import EndSeedData
 from dsh.core.repair import open_turn_closers
 from dsh.core.session import Session, SessionStore
 
@@ -184,44 +184,22 @@ def fork_session(
     if effective_title is None and source_session.header.title:
         effective_title = f"{source_session.header.title} (fork)"
 
-    forked = store.create(
-        cwd=source_session.header.cwd,
-        model=_source_model(source_session),
-        title=effective_title,
-        header_meta=header_meta,
-    )
-
-    for event in prefix:
-        event_type = str(getattr(event, "type"))
-        ignorable = bool(getattr(event, "ignorable", False))
-        orig_time = getattr(event, "time", None)
-        if event_type in SURFACE_EVENT_TYPES:
-            surface_op = getattr(event, "surfaceOp", "append")
-            source_seqs = getattr(event, "sourceEventSeqs", None)
-            forked.append(
-                event_type,
-                event.data,
-                surface_op=surface_op,
-                source_event_seqs=source_seqs,
-                ignorable=ignorable,
-                time=orig_time,
-            )
-        else:
-            forked.append(event_type, event.data, ignorable=ignorable, time=orig_time)
-
-    # Mark the boundary between inherited prefix events and child-owned events,
-    # keeping source boundary timestamp per 0.2.2-rc.5 session/src/fork.ts:26.
+    # Replay the exact immutable prefix, including optional records that
+    # this version can read but does not itself emit.
+    seed = Session(source_session.header, prefix)
     end_seed_time = getattr(prefix[-1], "time", None) if prefix else None
-    forked.append("session/end-seed", EndSeedData(inherited=True), time=end_seed_time)
-
-    # Close any open tool call, step, or turn with ForkedTurnEnd semantics.
-    closers = open_turn_closers(forked.events, cause="forked")
-    for closer in closers:
-        forked.append(
+    seed.append("session/end-seed", EndSeedData(inherited=True), time=end_seed_time)
+    for closer in open_turn_closers(seed.events, cause="forked"):
+        seed.append(
             closer.type,
             closer.data,
             source_event_seqs=closer.source_event_seqs,
             time=end_seed_time,
         )
-
-    return forked
+    return store.create(
+        cwd=source_session.header.cwd,
+        model=_source_model(source_session),
+        title=effective_title,
+        header_meta=header_meta,
+        initial_events=seed.events,
+    )

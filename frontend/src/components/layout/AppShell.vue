@@ -9,6 +9,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { storeToRefs } from 'pinia'
 import { useSessionStore } from '@/stores/session'
+import { importSessionLog } from '@/api/http'
 import { useInteractionStore } from '@/stores/interaction'
 import { useCatalogStore } from '@/stores/catalog'
 import { useSettingsStore } from '@/stores/settings'
@@ -182,6 +183,42 @@ const settingsOpen = ref<boolean>(false)
 const settingsInitialTab = ref<SettingsTabId>('general')
 const navMoreOpen = ref<boolean>(false)
 const footerMoreOpen = ref<boolean>(false)
+const importOpen = ref(false)
+const importLog = ref<File | null>(null)
+const importFiles = ref<File[]>([])
+const importBusy = ref(false)
+const importError = ref<string | null>(null)
+
+function openSessionImport(): void {
+  footerMoreOpen.value = false
+  importLog.value = null
+  importFiles.value = []
+  importError.value = null
+  importOpen.value = true
+}
+
+function selectImportFiles(event: Event, kind: 'log' | 'attachments'): void {
+  const files = Array.from((event.target as HTMLInputElement).files ?? [])
+  if (kind === 'log') importLog.value = files[0] ?? null
+  else importFiles.value = files
+}
+
+async function submitSessionImport(): Promise<void> {
+  if (!importLog.value || importBusy.value) return
+  importBusy.value = true
+  importError.value = null
+  try {
+    const session = await importSessionLog(importLog.value, importFiles.value, activeWorkspace.value?.rootPath)
+    importOpen.value = false
+    await sessionStore.refreshSessions()
+    await sessionStore.openSession(session.header.id)
+    await router.push('/')
+  } catch (error) {
+    importError.value = error instanceof Error ? error.message : '会话导入失败'
+  } finally {
+    importBusy.value = false
+  }
+}
 
 function openSettingsTab(tab: SettingsTabId = 'general'): void {
   navMoreOpen.value = false
@@ -813,6 +850,12 @@ onBeforeUnmount(() => {
               </span>
               <span class="sidebar__popover-kbd">Ctrl + Alt + ,</span>
             </button>
+            <button type="button" class="sidebar__popover-item" role="menuitem" @click="openSessionImport">
+              <span class="sidebar__popover-row">
+                <Icon name="file" :size="15" />
+                <span>导入会话 JSONL</span>
+              </span>
+            </button>
             <button type="button" class="sidebar__popover-item" role="menuitem" @click="openFeedback">
               <span class="sidebar__popover-row">
                 <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -1269,6 +1312,34 @@ onBeforeUnmount(() => {
     <SettingsModal :open="settingsOpen" :initial-tab="settingsInitialTab" @close="settingsOpen = false" />
     <ContextModal />
 
+    <div v-if="importOpen" class="feedback-backdrop" @click.self="!importBusy && (importOpen = false)">
+      <form class="feedback-modal" role="dialog" aria-modal="true" aria-label="导入会话 JSONL"
+        @submit.prevent="submitSessionImport" @keydown.esc="!importBusy && (importOpen = false)">
+        <header class="feedback-modal__head">
+          <h2>导入会话 JSONL</h2>
+        </header>
+        <div class="feedback-modal__body session-import-fields">
+          <label>
+            <span>会话日志</span>
+            <input type="file" accept=".jsonl,.zstd" required :disabled="importBusy"
+              @change="selectImportFiles($event, 'log')" />
+          </label>
+          <label>
+            <span>原始附件（如有）</span>
+            <input type="file" multiple :disabled="importBusy" @change="selectImportFiles($event, 'attachments')" />
+          </label>
+          <p>导入后会在当前工作区创建新会话。跨实例导入时，请同时选择日志引用的附件文件。</p>
+          <p v-if="importError" role="alert">{{ importError }}</p>
+        </div>
+        <footer class="feedback-modal__foot">
+          <button type="button" class="button" :disabled="importBusy" @click="importOpen = false">取消</button>
+          <button type="submit" class="button button--primary" :disabled="importBusy || !importLog">
+            {{ importBusy ? '正在导入…' : '导入会话' }}
+          </button>
+        </footer>
+      </form>
+    </div>
+
     <div v-if="feedbackOpen" class="feedback-backdrop" @click.self="feedbackOpen = false">
       <div class="feedback-modal" role="dialog" aria-modal="true" aria-label="意见反馈">
         <header class="feedback-modal__head">
@@ -1561,6 +1632,10 @@ onBeforeUnmount(() => {
   font-size: 15px;
   font-weight: 500;
 }
+
+.session-import-fields { display: grid; gap: 12px; }
+.session-import-fields label { display: grid; gap: 6px; }
+.session-import-fields [role="alert"] { color: var(--danger, #b42318); overflow-wrap: anywhere; }
 
 .feedback-modal__body {
   padding: 16px 18px;

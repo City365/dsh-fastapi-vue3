@@ -40,7 +40,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from dsh.contracts.events import KNOWN_EVENT_TYPES, SURFACE_EVENT_TYPES, ReplaceSurfaceOp
-from dsh.contracts.messages import Message
+from dsh.contracts.messages import ImageBlock, Message
 
 __all__ = [
     "Replacement",
@@ -386,6 +386,7 @@ class SurfaceFold:
     _replacements: list[Replacement] = field(default_factory=list)
     _log: list[BaseModel] = field(default_factory=list)
     _replace_generation: int = 0
+    _offloaded_images: dict[int, set[int]] = field(default_factory=dict)
 
     @property
     def nodes(self) -> list[int]:
@@ -445,6 +446,13 @@ class SurfaceFold:
         if seq != expected:
             raise SurfaceError(f"session event seq {seq} is not contiguous; expected {expected}")
         operation = validate_surface_metadata(event)
+        if event.type == "image/offload":
+            for target in event.data.targets:
+                source = self._lookup(target.seq)
+                message = derive_event_message(source) if source is not None else None
+                images = sum(isinstance(block, ImageBlock) for block in message.content) if message else 0
+                if any(type(index) is not int or not 0 <= index < images for index in target.imageIndexes):
+                    raise SurfaceError(f"image/offload has an invalid image index at seq {target.seq}")
         if operation is None:
             return _Plan(kind="noop", seq=seq)
         if operation == "append":
@@ -490,6 +498,17 @@ class SurfaceFold:
         messages: list[Message] = []
         for seq in self._nodes:
             message = derive_event_message(self._log[seq])
+            indexes = self._offloaded_images.get(seq)
+            if message is not None and indexes:
+                image_index = 0
+                content = []
+                for block in message.content:
+                    if isinstance(block, ImageBlock):
+                        if image_index in indexes:
+                            block = block.model_copy(update={"offloaded": True})
+                        image_index += 1
+                    content.append(block)
+                message = message.model_copy(update={"content": content})
             if message is not None:
                 messages.append(message)
         return messages
@@ -501,6 +520,9 @@ class SurfaceFold:
         :param event: the event the plan belongs to.
         """
         self._log.append(event)
+        if event.type == "image/offload":
+            for target in event.data.targets:
+                self._offloaded_images.setdefault(target.seq, set()).update(target.imageIndexes)
         if plan.kind == "append":
             self._nodes.append(plan.seq)
         elif plan.kind == "replace" and plan.replacement is not None:

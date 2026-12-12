@@ -17,6 +17,7 @@
     "preview": "vite preview --port 5273"
   },
   "dependencies": {
+    "@deepseek-ai/dsh-session-format-catalog": "0.2.3-alpha.3",
     "dompurify": "^3.2.7",
     "highlight.js": "^11.11.1",
     "marked": "^15.0.12",

@@ -608,6 +608,22 @@ class AgentInboxSplicedData(_Open):
     discardedClaimIds: list[str] | None = None
 
 
+class ImageOffloadTarget(_Open):
+    seq: int = Field(ge=0, strict=True)
+    imageIndexes: list[int]
+
+
+class ImageOffloadData(_Open):
+    targets: list[ImageOffloadTarget]
+
+
+class ImageOffloadEvent(_Event):
+    """Mark image inputs omitted from later model requests while preserving their bytes."""
+
+    type: Literal["image/offload"] = "image/offload"
+    data: ImageOffloadData
+
+
 class AgentInboxSplicedEvent(_Event):
     """Durable, non-surface mutation of one agent inbox list."""
 
@@ -618,6 +634,7 @@ class AgentInboxSplicedEvent(_Event):
 SessionEvent = Annotated[
     Union[
         AgentInboxSplicedEvent,
+        ImageOffloadEvent,
         TurnStartEvent,
         TurnEndEvent,
         StepStartEvent,
@@ -656,6 +673,7 @@ SURFACE_EVENT_TYPES: frozenset[str] = frozenset(
 KNOWN_EVENT_TYPES: frozenset[str] = frozenset(
     {
         "agent/inbox/spliced",
+        "image/offload",
         "turn/start",
         "turn/end",
         "step/start",
@@ -694,6 +712,27 @@ def parse_event(raw: dict[str, Any]) -> BaseModel:
     :raises ValueError: for an unrecognized required event type.
     """
     event_type = raw.get("type")
+    references = raw.get("sourceEventSeqs")
+    if event_type in SURFACE_EVENT_TYPES and isinstance(references, list) and any(
+        isinstance(ref, list) for ref in references
+    ):
+        # Native V4 JSONL compacts runs of source sequences to [first, last].
+        seq = raw.get("seq")
+        expanded: list[int] = []
+        previous = -1
+        for ref in references:
+            if isinstance(ref, list) and len(ref) == 2:
+                first, last = ref
+            else:
+                first = last = ref
+            if not (
+                type(first) is int and type(last) is int and type(seq) is int
+                and previous < first <= last < seq
+            ):
+                raise ValueError("invalid packed sourceEventSeqs range")
+            expanded.extend(range(first, last + 1))
+            previous = last
+        raw = {**raw, "sourceEventSeqs": expanded}
     if isinstance(event_type, str) and event_type.startswith("plugin:"):
         return PluginRecordEvent.model_validate(raw)
     if event_type not in KNOWN_EVENT_TYPES:

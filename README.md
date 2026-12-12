@@ -134,6 +134,10 @@ POST /api/sessions/{id}/compact → 压缩事务（compaction/start → summary 
 
 ## 与 TS 版互读
 
+在侧栏底部的「更多」中选择「导入会话 JSONL」。导入会在选定工作区创建一个新会话，保留会话事件和模型上下文，源日志中的队列、权限和模型路由只用于查阅。
+
+支持完整的 V0–V4 JSONL 和 Zstandard 压缩日志。V0–V3 使用固定到 DSH 0.2.3-alpha.3 的官方迁移器，需在服务端安装 Node.js，并在 `frontend` 执行 `npm ci`。V4 可直接读取。日志支持到 32 MiB，跨实例时请同时选择原始附件文件。日志只记录引用，系统校验附件的摘要和大小，在找到完整字节后才发布会话。依赖其他会话文件或本版本无法回放的必需事件会提示导入失败。
+
 `session.v4.jsonl` 每行是一个 `SessionEvent`：`{type, seq, time, data, surfaceOp?, sourceEventSeqs?, ignorable?}`，
 字段名保持 camelCase。Python 侧写入的日志字段集合与 `packages/core/session/src/types.ts`
 的 `SessionEventMap` 一致，`/export` 的产物可用 TS 版 `Session` 直接重放（v4 且不压缩）。

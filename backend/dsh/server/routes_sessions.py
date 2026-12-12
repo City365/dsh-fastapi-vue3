@@ -25,13 +25,17 @@ session with nothing worth compacting, which §4 does not name.
 
 from __future__ import annotations
 
-from typing import Any
+import asyncio
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, File, Form, Query, Request, UploadFile
 from fastapi.responses import JSONResponse, PlainTextResponse
 
 from dsh import __version__ as server_version
-from dsh.contracts import SESSION_FORMAT_VERSION
+from dsh.contracts import SESSION_FORMAT_VERSION, HarnessError
+from dsh.session.import_jsonl import (
+    MAX_IMPORT_ATTACHMENT_BYTES, MAX_LOG_BYTES, ImportedAttachment, prepare_session_import,
+)
 
 from . import schemas
 from .state import COMPACTION_UNAVAILABLE_MESSAGE, AppState, dump_any
@@ -117,6 +121,39 @@ async def create_session(body: schemas.CreateSessionRequest, request: Request) -
         title=body.title,
         agent_preset=body.agentPreset or body.preset,
     )
+    return schemas.SessionResponse(session=_snapshot(state.snapshot(session.id)))
+
+
+@router.post("/sessions/import", response_model=schemas.SessionResponse, status_code=201)
+async def import_session(
+    request: Request,
+    log: Annotated[UploadFile, File()],
+    attachments: Annotated[list[UploadFile] | None, File()] = None,
+    cwd: Annotated[str | None, Form()] = None,
+) -> schemas.SessionResponse:
+    state = state_of(request)
+    data = await log.read(MAX_LOG_BYTES + 1)
+    if len(data) > MAX_LOG_BYTES:
+        raise HarnessError("会话日志超过 32 MiB。", "SESSION_IMPORT_TOO_LARGE")
+    if len(attachments or ()) > 32:
+        raise HarnessError("一次最多导入 32 个附件。", "SESSION_IMPORT_TOO_LARGE")
+    uploads = []
+    remaining = MAX_IMPORT_ATTACHMENT_BYTES
+    for upload in attachments or ():
+        limit = min(remaining, state.attachments.max_bytes)
+        content = await upload.read(limit + 1)
+        if len(content) > limit:
+            raise HarnessError("会话附件超过上传大小限制。", "SESSION_IMPORT_TOO_LARGE")
+        remaining -= len(content)
+        uploads.append(ImportedAttachment(
+            upload.filename or "attachment", upload.content_type or "application/octet-stream", content,
+        ))
+    try:
+        prepared = await asyncio.to_thread(prepare_session_import, data, state.attachments, uploads)
+    except (ValueError, RecursionError) as error:
+        detail = str(error).splitlines()[0][:400]
+        raise HarnessError(f"无法导入会话：{detail}", "INVALID_REQUEST") from error
+    session = state.publish_imported_session(prepared, cwd)
     return schemas.SessionResponse(session=_snapshot(state.snapshot(session.id)))
 
 

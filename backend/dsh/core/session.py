@@ -62,6 +62,7 @@ from dsh.contracts.events import (
     EpochHeader,
     LlmRetryEvent,
     LlmRetryStartedEvent,
+    ImageOffloadEvent,
     PermissionPresetEvent,
     PluginRecordEvent,
     RequestContext,
@@ -123,6 +124,7 @@ _EVENT_CLASSES: dict[str, type[BaseModel]] = {
     "permission/preset": PermissionPresetEvent,
     "llm/retry": LlmRetryEvent,
     "llm/retry-started": LlmRetryStartedEvent,
+    "image/offload": ImageOffloadEvent,
 }
 
 
@@ -428,12 +430,7 @@ class Session:
         :returns: messages in surface order, excluding shadowed nodes and
             empty-content system/developer/assistant messages.
         """
-        messages: list[Message] = []
-        for seq in self._fold.nodes:
-            message = derive_event_message(self._log[seq])
-            if message is not None:
-                messages.append(message)
-        return messages
+        return self._fold.derive_messages()
 
     def head_system_text(self) -> str | None:
         """Read the rendered text of the system prompt at the surface head.
@@ -646,6 +643,7 @@ class SessionStore(Protocol):
         model: str = "deepseek-chat",
         title: str | None = None,
         header_meta: dict[str, Any] | None = None,
+        initial_events: Sequence[BaseModel] = (),
     ) -> Session:
         """Create and store a fresh session.
 
@@ -653,6 +651,7 @@ class SessionStore(Protocol):
         :param model: model identifier shown by the session list.
         :param title: display title.
         :param header_meta: additional header fields in camelCase.
+        :param initial_events: a complete validated event prefix to publish with the header.
         :returns: the created session.
         """
 

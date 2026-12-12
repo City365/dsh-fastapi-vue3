@@ -21,6 +21,15 @@ import type {
 /** Base path of the wire API; relative so both dev proxy and production mount work. */
 export const API_BASE = '/api'
 
+export async function importSessionLog(log: File, attachments: File[], cwd?: string): Promise<Snapshot> {
+  const form = new FormData()
+  form.append('log', log)
+  for (const file of attachments) form.append('attachments', file)
+  if (cwd) form.append('cwd', cwd)
+  const { session } = await request<{ session: Snapshot }>('/sessions/import', { method: 'POST', body: form })
+  return session
+}
+
 /** A backend refusal carrying the wire error code from `docs/03-WIRE-API.md` §5. */
 export class ApiError extends Error {
   readonly code: string
@@ -53,12 +62,13 @@ interface RequestOptions {
 
 async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
   const { method = 'GET', body, signal } = options
+  const form = body instanceof FormData
   let response: Response
   try {
     response = await fetch(`${API_BASE}${path}`, {
       method,
-      headers: body === undefined ? undefined : { 'content-type': 'application/json' },
-      body: body === undefined ? undefined : JSON.stringify(body),
+      headers: body === undefined || form ? undefined : { 'content-type': 'application/json' },
+      body: body === undefined ? undefined : form ? body : JSON.stringify(body),
       signal,
     })
   } catch (error) {

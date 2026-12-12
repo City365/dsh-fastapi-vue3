@@ -70,6 +70,7 @@ from dsh.plugins.personality_employees import EmployeeBindings, EmployeeCatalog,
 from dsh.sandbox import PermissionManager, SandboxExecutionPolicy, render_policy_context
 from dsh.sandbox.roots import DirectoryAccess
 from dsh.schedule import ScheduleDeliveryReceipt, ScheduleManager, ScheduleRecord, ScheduleTaskTool
+from dsh.session.import_jsonl import PreparedSessionImport
 from dsh.session.persistence_jsonl import JsonlSessionStore
 from dsh.session.projection import (
     ProjectionCache,
@@ -1327,6 +1328,25 @@ class AppState:
         self.ctx.emit("sessions/changed", {"kind": "created", "sessionId": forked.id})
         return forked
 
+    def publish_imported_session(self, imported: PreparedSessionImport, cwd: str | None) -> Session:
+        """Publish validated history under a new local identity and current settings."""
+        source = imported.session
+        workdir = self.require_workspace_cwd(cwd) if cwd else self.settings.cwd or str(Path.cwd())
+        call_config = self.resolve_call_config()
+        for item in imported.new_attachments:
+            self.attachments.save(item.content, item.name, item.media_type)
+        session = self.store.create(
+            cwd=workdir,
+            model=call_config.model,
+            title=source.header.title,
+            header_meta={"isSeeded": source.header.isSeeded},
+            initial_events=source.events,
+        )
+        self._sessions[session.id] = session
+        self._attach_session_hooks(session)
+        self.ctx.emit("sessions/changed", {"kind": "created", "sessionId": session.id})
+        return session
+
     def delete_session(self, session_id: str) -> None:
         """Delete a session and drop its live agent and background turn.
 
@@ -1492,6 +1512,8 @@ class AppState:
         context_route: tuple[str, str] | None = None
         for event in reversed(session.events):
             event_type = _event_type(event)
+            if event_type == "plugin:session-import":
+                break
             if event_type == "request/context" and context_route is None:
                 provider = _event_data(event, "provider", None)
                 model = _event_data(event, "model", None)

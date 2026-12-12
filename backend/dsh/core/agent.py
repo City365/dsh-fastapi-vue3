@@ -713,7 +713,7 @@ class Agent:
                             LlmFailure(message=error.message, code="MODEL_SWITCH_COMPACTION_FAILED")
                         ) from error
                     raise
-            self._write_system_message(turn, step, schemas)
+            supplemental_system = self._write_system_message(turn, step, schemas)
             context_messages = (
                 self.request_context_provider(turn, step, step_messages if first_attempt else (), first_attempt)
                 if self.request_context_provider is not None else ()
@@ -728,7 +728,7 @@ class Agent:
             self._write_request_header(turn, step, schemas)
             self._check_aborted()
             try:
-                outcome = await self._stream(turn, step, schemas)
+                outcome = await self._stream(turn, step, schemas, supplemental_system=supplemental_system)
             except _StreamFailure as failure:
                 # A provider-confirmed context overflow is retryable once the
                 # surface was genuinely reduced; the seam owns the retry budget
@@ -944,7 +944,7 @@ class Agent:
         context_window, _ = self._resolve_route_metadata(provider, model)
         return context_window
 
-    def _write_system_message(self, turn: int, step: int, schemas: Sequence[Any]) -> None:
+    def _write_system_message(self, turn: int, step: int, schemas: Sequence[Any]) -> str | None:
         """Log ``system/message`` when the assembled prompt changed.
 
         :param turn: owning turn.
@@ -952,16 +952,25 @@ class Agent:
         :param schemas: tool schemas offered to the model by this step.
         """
         text = self._assemble_prompt(schemas)
+        if (
+            self.session.surface.nodes
+            and self.session.latest_system_text() is None
+            and self.session.last_event_of("plugin:session-import") is not None
+        ):
+            # DSH requires a protected first surface node for system records.
+            # Preserve a headless import's coordinates and send a leading prompt.
+            return text or None
         if text == "" and self.session.head_system_text() is None:
-            return
+            return None
         message = self._prompt.system_update(self.session, text)
         if message is None:
-            return
+            return None
         self.session.append(
             "system/message",
             SystemMessageData(turn=turn, step=step, message=message),
             surface_op="append",
         )
+        return None
 
     # -- model stream -----------------------------------------------------
 
@@ -1006,7 +1015,9 @@ class Agent:
                 AssistantAttemptData(turn=turn, step=step, stream=records),
             )
 
-    async def _stream(self, turn: int, step: int, schemas: Sequence[Any]) -> _StreamOutcome:
+    async def _stream(
+        self, turn: int, step: int, schemas: Sequence[Any], *, supplemental_system: str | None = None
+    ) -> _StreamOutcome:
         """Run one model call and settle it into a durable stream.
 
         :param turn: owning turn.
@@ -1020,6 +1031,7 @@ class Agent:
         request = GenerateOptions(
             provider=config.provider,
             model=config.model,
+            system=supplemental_system,
             messages=[
                 message.model_dump(mode="json", by_alias=True, exclude_none=True)
                 for message in self.session.derive_messages()
