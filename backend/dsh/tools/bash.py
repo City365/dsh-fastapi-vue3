@@ -25,6 +25,7 @@ import re
 import shutil
 import signal as signal_mod
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -160,6 +161,8 @@ def _stream_text(stream: dict[str, Any]) -> str:
 
 def render_result(value: dict[str, Any]) -> str:
     """Render one completed run into the model-facing text."""
+    if value.get("kind") == "background":
+        return "Background job_id: " + value["job_id"]
     body = _stream_text(value.get("stdout") or {})
     stderr = _stream_text(value.get("stderr") or {})
     if stderr:
@@ -218,6 +221,7 @@ class BashTool(ToolDefinition):
                 ),
             },
             "command": {"type": "string", "required": True, "description": "The shell command to execute."},
+            "run_in_background": {"type": "boolean", "description": "Return job_id and collect with job_output."},
             "timeout_ms": {
                 "type": "number",
                 "description": (
@@ -309,25 +313,23 @@ class BashTool(ToolDefinition):
         env = os.environ.copy()
         env.setdefault("DSH_SESSION_ID", exec_ctx.session_id)
 
-        if sys.platform == "win32":
-            return await self._execute_windows(
-                prefix=prefix,
-                command=command,
-                cwd=cwd,
-                env=env,
-                budget=budget,
-                sandbox_policy=sandbox_policy,
-                exec_ctx=exec_ctx,
-            )
-        return await self._execute_posix(
-            prefix=prefix,
-            command=command,
-            cwd=cwd,
-            env=env,
-            budget=budget,
-            sandbox_policy=sandbox_policy,
-            exec_ctx=exec_ctx,
-        )
+        executor = self._execute_windows if sys.platform == "win32" else self._execute_posix
+        options = dict(prefix=prefix, command=command, cwd=cwd, env=env,
+                       budget=budget, sandbox_policy=sandbox_policy)
+        if args.get("run_in_background"):
+            if not getattr(self, "jobs", None):
+                raise HarnessError("Background jobs unavailable", "INVALID_REQUEST")
+            detached = replace(exec_ctx, signal=asyncio.Event())
+
+            async def produce(emit):
+                result = await executor(**options, exec_ctx=detached)
+                for line in render_result(result).splitlines():
+                    emit(line)
+                return result["exitCode"] if result["exitCode"] is not None else 1
+
+            record = self.jobs.submit(exec_ctx.session_id, description, str(cwd), self.name, produce, context=exec_ctx)
+            return {"kind": "background", "job_id": record.id, "cwd": str(cwd)}
+        return await executor(**options, exec_ctx=exec_ctx)
 
     async def _execute_windows(
         self,
@@ -541,6 +543,8 @@ class BashTool(ToolDefinition):
         return {**terminal_view(render_result(value)), "cwd": value.get("cwd")}
 
     def validate_output(self, args: Any, value: Any) -> None:
+        if value.get("kind") == "background" and value.get("job_id"):
+            return
         violations = validate_json_schema(self._output_schema(), value)
         if violations:
             from ..contracts.errors import ToolOutputError

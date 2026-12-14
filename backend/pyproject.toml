@@ -15,6 +15,7 @@ dependencies = [
     "python-multipart>=0.0.9",
     "zstandard>=0.23",
     "tzlocal>=5",
+    "quickjs-ng==0.18.0.2",
 ]
 
 [project.optional-dependencies]

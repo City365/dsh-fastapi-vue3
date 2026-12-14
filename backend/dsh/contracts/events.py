@@ -577,6 +577,17 @@ class LlmRetryStartedEvent(_Event):
     data: LlmRetryStartedData
 
 
+class WorkEvent(_Event):
+    """Non-surface facts owned by jobs, workflows and deliverables."""
+
+    type: Literal[
+        "job/registered", "job/settled", "deliverables/presented",
+        "tool-workflow/run-start", "tool-workflow/run-end",
+        "tool-workflow/agent-start", "tool-workflow/agent-end",
+    ]
+    data: dict[str, Any]
+
+
 class GoalChangeEvent(_Event):
     """Durable goal revision in the alpha.3 session format."""
 
@@ -668,6 +679,7 @@ SessionEvent = Annotated[
         LlmRetryEvent,
         LlmRetryStartedEvent,
         GoalChangeEvent,
+        WorkEvent,
     ],
     Field(discriminator="type"),
 ]
@@ -708,6 +720,14 @@ KNOWN_EVENT_TYPES: frozenset[str] = frozenset(
         "llm/retry",
         "llm/retry-started",
         "goal/change",
+        "job/registered",
+        "job/settled",
+        "deliverables/presented",
+        "tool-workflow/run-start",
+        "tool-workflow/run-end",
+        "tool-workflow/agent-start",
+        "tool-workflow/agent-end",
+
     }
 )
 """Every core event type; plugin records use the ``plugin:`` prefix."""

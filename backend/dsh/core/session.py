@@ -63,6 +63,7 @@ from dsh.contracts.events import (
     LlmRetryEvent,
     LlmRetryStartedEvent,
     GoalChangeEvent,
+    WorkEvent,
     ImageOffloadEvent,
     PermissionPresetEvent,
     PluginRecordEvent,
@@ -126,6 +127,14 @@ _EVENT_CLASSES: dict[str, type[BaseModel]] = {
     "llm/retry": LlmRetryEvent,
     "llm/retry-started": LlmRetryStartedEvent,
     "goal/change": GoalChangeEvent,
+    "job/registered": WorkEvent,
+    "job/settled": WorkEvent,
+    "deliverables/presented": WorkEvent,
+    "tool-workflow/run-start": WorkEvent,
+    "tool-workflow/run-end": WorkEvent,
+    "tool-workflow/agent-start": WorkEvent,
+    "tool-workflow/agent-end": WorkEvent,
+
     "image/offload": ImageOffloadEvent,
 }
 

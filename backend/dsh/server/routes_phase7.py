@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import uuid
 from typing import Any, Literal
 
 from fastapi import APIRouter, Query, Request
@@ -12,6 +13,7 @@ from pydantic import BaseModel, Field
 from dsh.contracts import HarnessError, ToolRunContext
 from dsh.goal import GoalStore
 from dsh.jobs import JobManager
+from dsh.jobs.activity import activity
 from dsh.mcp import McpManager
 from dsh.preset import PresetRegistry
 from dsh.schedule import ScheduleManager
@@ -28,6 +30,8 @@ router = APIRouter(prefix="/api", tags=["phase7"])
 
 _STATUS_BY_CODE: dict[str, int] = {
     "JOB_NOT_FOUND": 404,
+    "JOB_EXPIRED": 410,
+    "JOB_CAPACITY_EXCEEDED": 409,
     "SUBAGENT_NOT_FOUND": 404,
     "TASK_NOT_FOUND": 404,
     "TEAM_TASK_NOT_FOUND": 404,
@@ -187,6 +191,32 @@ class UpdateScheduleBody(BaseModel):
 # ---------------------------------------------------------------------------
 # Background jobs
 # ---------------------------------------------------------------------------
+
+
+class WorkflowBatch(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    prompts: list[str] = Field(min_length=1, max_length=8)
+
+
+@router.post("/sessions/{session_id}/workflows")
+async def start_batch(session_id: str, body: WorkflowBatch, request: Request) -> Any:
+    host = request.app.state.dsh
+    session = host.session(session_id)
+    tool = host.registry.resolve("workflow")
+    args = {"meta": {"name": body.name, "description": "Parallel review"},
+            "args": {"prompts": body.prompts}, "run_in_background": True,
+            "script": 'phase("并行处理"); return await parallel(args.prompts.map((p,i)=>()=>agent(p,{label:"成员"+(i+1)})))'}
+    ctx = ToolRunContext(uuid.uuid4().hex, tool.name, args, session_id=session_id, cwd=session.header.cwd)
+    denial = await host._enforce_tool_policy(tool, args, ctx)
+    if denial or not body.name.strip() or not all(p.strip() for p in body.prompts):
+        return _err(HarnessError(denial or "任务名和成员指令不能为空", "INVALID_REQUEST"))
+    # A manually launched batch belongs to the UI, not a model tool call.
+    return await tool.start_batch(args, ctx)
+
+
+@router.get("/sessions/{session_id}/activity")
+async def session_activity(session_id: str, request: Request) -> Any:
+    return activity(request.app.state.dsh, session_id)
 
 
 @router.get("/sessions/{session_id}/jobs")

@@ -57,6 +57,9 @@ from dsh.goal import GoalStore, UpdateGoalTool
 from dsh.goal.store import CreateGoalTool, GetGoalTool
 from dsh.guard import RepeatToolReminder
 from dsh.interaction import AskUserQuestionManager, AskUserQuestionTool
+from dsh.jobs.activity import PresentTool
+from dsh.jobs.manager import JobKillTool
+from dsh.jobs.workflow import WorkflowTool
 from dsh.jobs import JobListTool, JobManager, JobOutputTool, JobStopTool
 from dsh.llm.deepseek import DeepSeekAdapter
 from dsh.llm.mock import MockAdapter
@@ -604,7 +607,11 @@ class AppState:
         self.plan_manager: PlanManager = PlanManager(home)
         self.commands: SlashCommandRegistry = SlashCommandRegistry()
         self.attachments = attachments
+        self.workflow_members: set[str] = set()
         self.jobs: JobManager = JobManager()
+        self.jobs.session = self.session
+        self.jobs.notify = self._job_notice
+        self.jobs.steered = lambda sid: any(m.source.kind == "user" for m in self.agent_for(sid).inbox.next_step)
         self.subagents: SubagentManager = SubagentManager()
         self.builtin_config: BuiltinPluginConfig = load_builtin_config(home)
         self.team: TeamBoard = TeamBoard(home)
@@ -613,6 +620,9 @@ class AppState:
         self.skills: SkillLoader = SkillLoader(home)
         self.presets: PresetRegistry = PresetRegistry()
         self.windows_standard_tools = load_windows_standard_tools(registry)
+        for tools, name in ((registry, "bash"), (self.windows_standard_tools, "pwsh")):
+            if tools and (tool := tools.resolve(name)):
+                tool.jobs = self.jobs
         self._windows_standard_context = None
         if self.windows_standard_tools is not None:
             self._windows_standard_context = WindowsStandardContext(home, self.projections)
@@ -2150,6 +2160,9 @@ class AppState:
             root = self.root_session_id(record.parentSession)
             if root in self.goals.armed and not self.subagents.running_for_root(root):
                 self.start_turn(root)
+            # The workflow returns a single aggregate result to its caller.
+            if (record.sessionId or record.id) in self.workflow_members:
+                return
             parent_agent = self._agents.get(record.parentSession)
             if parent_agent is None or getattr(parent_agent, "inbox", None) is None:
                 return
@@ -2441,6 +2454,19 @@ class AppState:
         self._tasks[session_id] = loop.create_task(
             self._drive(session_id, live), name=f"dsh-turn-{session_id}"
         )
+
+    def _job_notice(self, record: Any, tail: str) -> None:
+        sid = record.sessionId
+        agent = self._agents.get(sid)
+        if not agent:
+            return
+        summary = f"Job {record.id} {record.status}"
+        message = create_user_message([TextBlock(text=f"{summary}\n{tail}")],
+                                      source={"kind": "tool-jobs", "form": "notice", "summary": summary})
+        if agent.status_frame()["state"] == "cancelled":
+            agent.enqueue_step(message)
+        else:
+            self.enqueue(sid, message, mode="next-step" if agent.status_frame()["state"] == "running" else "next-turn")
 
     def arm_goal(self, sid: str) -> None:
         """Continuation permission belongs to this process, never to a restored log."""
@@ -3374,6 +3400,9 @@ def build_state(home: Path | None = None) -> AppState:
         JobListTool(state.jobs),
         JobOutputTool(state.jobs),
         JobStopTool(state.jobs),
+        JobKillTool(state.jobs),
+        WorkflowTool(state),
+        PresentTool(),
         ListAgentsTool(state),
         RelayTool(state),
         InterruptAgentTool(state),

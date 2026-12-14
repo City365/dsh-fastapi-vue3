@@ -254,6 +254,12 @@ class SkillInvocationSource(_SourceBase):
     name: str
 
 
+class JobNoticeSource(_SourceBase):
+    kind: Literal["tool-jobs"] = "tool-jobs"
+    form: Literal["notice"] = "notice"
+    summary: str
+
+
 class ScheduleSource(_SourceBase):
     """Durable attribution for a scheduled reminder delivered to an Agent."""
 
@@ -275,6 +281,7 @@ MessageSource = Annotated[
         SkillCatalogSource,
         SkillInvocationSource,
         ScheduleSource,
+        JobNoticeSource,
     ],
     Field(discriminator="kind"),
 ]

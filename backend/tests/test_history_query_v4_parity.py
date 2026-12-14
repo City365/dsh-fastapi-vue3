@@ -90,12 +90,14 @@ class _FixedReadTool(ToolDefinition):
 
 
 class _ScriptedLlm:
+    small_window = 9_000
+
     def __init__(self, scripts: list[list[Any]]) -> None:
         self._scripts = list(scripts)
         self._index = 0
 
     def resolve_model(self, provider: str, model: str) -> LlmModelInfo:
-        window = 128_000 if model != "tiny-model" else 9_000
+        window = 128_000 if model != "tiny-model" else self.small_window
         return LlmModelInfo(
             id=model,
             name=model,
@@ -405,11 +407,18 @@ async def test_python_v4_log_passes_official_dsh_validator_unmodified(tmp_path: 
         config={"headroomTokens": 500, "retainTokens": 0},
     )
     # Idle model-switch compaction (owner=None) against smaller window -> must NOT emit out-of-turn tool/result prune
-    await compactor.compact_for_model_switch(
+    # The full built-in tool catalog is fixed overhead, outside compactable history.
+    # Keep the 80% pressure threshold 1200 tokens below the uncompressed request,
+    # midway through the ~2500-token fixture, even as tool schemas change.
+    before = meter.measure(session).total_tokens
+    llm.small_window = (before - 1200) * 5 // 4
+    switched = await compactor.compact_for_model_switch(
         agent,
         {"provider": "deepseek", "model": "tiny-model"},
         owner=None,
     )
+    assert switched is not None
+    assert meter.measure(session).total_tokens < before - 1200
     assert not any(ev.type == "compaction/prune" for ev in session.events), (
         "idle maintenance compaction must not write out-of-turn tool/result replacements"
     )

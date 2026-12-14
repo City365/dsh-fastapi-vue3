@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, onBeforeUnmount, computed } from 'vue'
+import WorkPanel from './WorkPanel.vue'
 import { request } from '@/api/http'
 import { useSessionStore } from '@/stores/session'
 import { useInteractionStore } from '@/stores/interaction'
@@ -76,6 +77,7 @@ function update(task: Task, status: string) {
   <section class="agents">
     <button v-if="parent" @click="session.openSession(parent)">← 返回上级会话</button>
     <button :aria-expanded="open" @click="toggle">{{ open ? '收起协作' : '子智能体与团队' }}</button>
+    <WorkPanel :key="sid" :sid="sid" />
     <div v-if="open" class="panel">
       <div class="row">
         <strong>子智能体 · {{ children.length }}</strong>

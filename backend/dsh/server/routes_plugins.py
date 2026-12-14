@@ -183,7 +183,7 @@ def _build_builtin_plugins_payload(request: Request) -> dict[str, Any]:
             "description": "让 AI 查看后台任务、读取输出或停止任务。",
             "presets": ["standard", "ptc"],
             "status": "active",
-            "tools": _bound(["job_list", "job_output", "job_stop"]),
+            "tools": _bound(["job_list", "job_output", "job_stop", "job_kill"]),
             "config": {"managedBy": "JobManager"},
         },
         {

@@ -237,7 +237,9 @@ async def delete_session(session_id: str, request: Request) -> schemas.OkRespons
     :param request: the current request.
     :returns: ``{"ok": true}``.
     """
-    state_of(request).delete_session(session_id)
+    state = state_of(request)
+    await state.jobs.close_owner(session_id)
+    state.delete_session(session_id)
     return schemas.OkResponse()
 
 
