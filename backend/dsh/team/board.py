@@ -31,7 +31,7 @@ __all__ = [
 ]
 
 TEAM_TOOL_NAMES: frozenset[str] = frozenset(
-    {"team_task_create", "team_task_update", "team_task_list"}
+    {"team_task_create", "team_task_update", "team_task_list", "team_task_get"}
 )
 
 TEAM_COORDINATION_PROMPT = """\
@@ -40,6 +40,7 @@ You and your delegated subagents share a persistent team task board (`team_task_
 `team_task_update`, `team_task_list`).
 - Break complex multi-agent work into explicit shared tasks with clear owners and dependencies before or while delegating via `invoke_subagent`.
 - Update task status (`pending` -> `in_progress` -> `completed` or `blocked`) and record concise `result` summaries so every teammate and the user can track progress.
+- Use team_task_get for current revision. Claim ready work with owner self and status in_progress. Assignment does not wake agents.
 - Check `team_task_list` to coordinate handoffs and avoid duplicate work across teammates.\
 """
 
@@ -69,6 +70,7 @@ class TeamTask:
     description: str = ""
     status: TeamTaskStatus = "pending"
     owner: str | None = None
+    revision: int = 1
     dependencies: list[str] = field(default_factory=list)
     result: str | None = None
     createdAt: int = field(default_factory=_now_ms)
@@ -82,6 +84,7 @@ class TeamTask:
             "description": self.description,
             "status": self.status,
             "owner": self.owner,
+            "revision": self.revision,
             "dependencies": list(self.dependencies),
             "result": self.result,
             "createdAt": self.createdAt,
@@ -100,6 +103,7 @@ class TeamTask:
             description=str(raw.get("description", "")),
             status=status,  # type: ignore[arg-type]
             owner=raw.get("owner"),
+            revision=int(raw.get("revision", 1)),
             dependencies=[str(d) for d in raw.get("dependencies", [])],
             result=raw.get("result"),
             createdAt=int(raw.get("createdAt", _now_ms())),
@@ -232,7 +236,7 @@ class TeamBoard:
         self._dir.mkdir(parents=True, exist_ok=True)
         path = self._path(session_id)
         payload = {
-            "sessionId": session_id,
+            "sessionId": self.resolve_scope(session_id),
             "tasks": [t.to_dict() for t in tasks],
             "messages": [m.to_dict() for m in messages],
         }
@@ -251,6 +255,33 @@ class TeamBoard:
             if task.id == task_id:
                 return task
         raise HarnessError(f'team task "{task_id}" not found', "TEAM_TASK_NOT_FOUND")
+
+    resolve_member: Callable[[str, str], str] | None = None
+
+    def _owner(self, sid: str, name: str | None) -> str | None:
+        if not name:
+            return None
+        if name == "self":
+            return sid
+        if name == "lead":
+            return self.resolve_scope(sid)
+        return self.resolve_member(sid, name) if self.resolve_member else name
+
+    @staticmethod
+    def _validate(task: TeamTask, tasks: list[TeamTask]) -> None:
+        index = {item.id: item for item in tasks}
+        remaining = list(task.dependencies)
+        seen = set()
+        while remaining:
+            dep = remaining.pop()
+            if dep == task.id or dep not in index:
+                raise HarnessError("任务依赖不存在或形成循环", "INVALID_REQUEST")
+            if dep in seen:
+                continue
+            seen.add(dep)
+            if task.status in ("in_progress", "completed") and index[dep].status != "completed":
+                raise HarnessError("依赖任务尚未完成", "TEAM_CONFLICT")
+            remaining.extend(index[dep].dependencies)
 
     def create_task(
         self,
@@ -275,12 +306,15 @@ class TeamBoard:
             title=title.strip(),
             description=description,
             status=status,  # type: ignore[arg-type]
-            owner=owner,
+            owner=self._owner(session_id, owner),
             dependencies=[str(dep) for dep in (dependencies or [])],
             result=None,
             createdAt=now,
             updatedAt=now,
         )
+        self._validate(task, tasks)
+        if session_id != self.resolve_scope(session_id) and task.owner not in (None, session_id):
+            raise HarnessError("成员只能认领自己的任务", "TEAM_CONFLICT")
         tasks.append(task)
         self._save(session_id, tasks, messages)
         return task
@@ -296,6 +330,7 @@ class TeamBoard:
         owner: str | None = None,
         dependencies: list[str] | None = None,
         result: str | None = None,
+        revision: int | None = None,
     ) -> TeamTask:
         """Update fields of an existing task and persist."""
         if status is not None and status not in _VALID_STATUSES:
@@ -304,6 +339,14 @@ class TeamBoard:
         tasks, messages = self._load(session_id)
         for task in tasks:
             if task.id == task_id:
+                if revision is not None and revision != task.revision:
+                    raise HarnessError("任务已更新，请刷新后再操作", "TEAM_CONFLICT")
+                target = self._owner(session_id, owner) if owner is not None else task.owner
+                if session_id != self.resolve_scope(session_id):
+                    if task.owner not in (None, session_id) or target != session_id:
+                        raise HarnessError("只能认领空闲任务或更新自己的任务", "TEAM_CONFLICT")
+                    if task.owner is None and (task.status != "pending" or status != "in_progress"):
+                        raise HarnessError("请先认领就绪任务", "TEAM_CONFLICT")
                 if title is not None:
                     if not title.strip():
                         raise HarnessError("task title must be non-empty", "INVALID_REQUEST")
@@ -313,12 +356,14 @@ class TeamBoard:
                 if status is not None:
                     task.status = status  # type: ignore[assignment]
                 if owner is not None:
-                    task.owner = owner
+                    task.owner = target
                 if dependencies is not None:
                     task.dependencies = [str(d) for d in dependencies]
                 if result is not None:
                     task.result = result
-                task.updatedAt = _now_ms()
+                self._validate(task, tasks)
+                task.revision += 1
+                task.updatedAt = max(task.updatedAt + 1, _now_ms())
                 self._save(session_id, tasks, messages)
                 return task
         raise HarnessError(f'team task "{task_id}" not found', "TEAM_TASK_NOT_FOUND")
@@ -390,7 +435,8 @@ class TeamTaskCreateTool(ToolDefinition):
             exec_ctx.session_id,
             str(payload.get("title") or ""),
             description=str(payload.get("description") or ""),
-            owner=payload.get("owner"),
+            owner=("self" if payload.get("owner") and self._board.resolve_scope(exec_ctx.session_id)
+                   != exec_ctx.session_id else payload.get("owner")),
             dependencies=payload.get("dependencies"),
             status=str(payload.get("status") or "pending"),
         )
@@ -405,6 +451,7 @@ class TeamTaskUpdateTool(ToolDefinition):
     parameters: dict[str, Any] = {
         "type": "object",
         "properties": {
+            "revision": {"type": "integer"},
             "taskId": {"type": "string", "description": "Identifier of the task to update."},
             "title": {"type": "string"},
             "description": {"type": "string"},
@@ -413,7 +460,7 @@ class TeamTaskUpdateTool(ToolDefinition):
             "dependencies": {"type": "array", "items": {"type": "string"}},
             "result": {"type": "string"},
         },
-        "required": ["taskId"],
+        "required": ["taskId", "revision"],
     }
 
     def __init__(self, board: TeamBoard) -> None:
@@ -421,9 +468,10 @@ class TeamTaskUpdateTool(ToolDefinition):
 
     async def execute(self, args: Any, exec_ctx: ToolRunContext) -> dict[str, Any]:
         payload = args if isinstance(args, dict) else {}
+        if type(payload.get("revision")) is not int:
+            raise HarnessError("Read the task revision before updating", "INVALID_REQUEST")
         task = self._board.update_task(
-            exec_ctx.session_id,
-            str(payload.get("taskId") or ""),
+            exec_ctx.session_id, str(payload.get("taskId") or ""), revision=payload["revision"],
             title=payload.get("title"),
             description=payload.get("description"),
             status=payload.get("status"),
@@ -441,7 +489,10 @@ class TeamTaskListTool(ToolDefinition):
     description = "List all tasks on the session team board."
     parameters: dict[str, Any] = {
         "type": "object",
-        "properties": {},
+        "properties": {
+            "owner": {"type": "string"}, "unowned": {"type": "boolean"},
+            "status": {"type": "string"}, "ready": {"type": "boolean"},
+        },
     }
 
     def __init__(self, board: TeamBoard) -> None:
@@ -450,6 +501,19 @@ class TeamTaskListTool(ToolDefinition):
     async def execute(self, args: Any, exec_ctx: ToolRunContext) -> dict[str, Any]:
         tasks = self._board.list_tasks(exec_ctx.session_id)
         messages = self._board.list_messages(exec_ctx.session_id)
+        filters = args or {}
+        if "owner" in filters and "unowned" in filters:
+            raise HarnessError("Use either owner or unowned", "INVALID_REQUEST")
+        done = {t.id for t in tasks if t.status == "completed"}
+        if "owner" in filters:
+            owner = self._board._owner(exec_ctx.session_id, filters["owner"])
+            tasks = [t for t in tasks if t.owner == owner]
+        if "unowned" in filters:
+            tasks = [t for t in tasks if (t.owner is None) == filters["unowned"]]
+        if "status" in filters:
+            tasks = [t for t in tasks if t.status == filters["status"]]
+        if "ready" in filters:
+            tasks = [t for t in tasks if (t.status == "pending" and set(t.dependencies) <= done) == filters["ready"]]
         return {
             "tasks": [t.to_dict() for t in tasks],
             "messages": [m.to_dict() for m in messages],
@@ -457,3 +521,12 @@ class TeamTaskListTool(ToolDefinition):
 
     def is_concurrency_safe(self, args: Any) -> bool:
         return True
+
+
+class TeamTaskGetTool(TeamTaskListTool):
+    name = "team_task_get"
+    description = "Read a shared task, including owner, dependencies and revision."
+    parameters = {"type": "object", "properties": {"taskId": {"type": "string"}}, "required": ["taskId"]}
+
+    async def execute(self, args: Any, exec_ctx: ToolRunContext) -> dict[str, Any]:
+        return {"task": self._board.get_task(exec_ctx.session_id, args["taskId"]).to_dict()}

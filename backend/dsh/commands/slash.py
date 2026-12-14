@@ -270,6 +270,8 @@ def _cmd_export(state: Any, session_id: str, args: str) -> dict[str, Any]:
 
 
 def _cmd_goal(state: Any, session_id: str, args: str) -> dict[str, Any]:
+    if hasattr(state, "session") and hasattr(state, "arm_goal"):
+        state.session(session_id)
     store = getattr(state, "goals", None) or GoalStore(Path(state.home))
     cleaned = args.strip()
     existing = store.get(session_id)
@@ -281,7 +283,53 @@ def _cmd_goal(state: Any, session_id: str, args: str) -> dict[str, Any]:
             "message": f"当前目标：{current}" if current else "当前会话还没有目标。",
             "data": {"sessionId": session_id, "goal": current},
         }
-    store.set(session_id, cleaned, criteria=existing.criteria if existing else None)
+    def rejected(message: str) -> dict[str, Any]:
+        return {"ok": False, "command": "goal", "message": message}
+
+    limit = None
+    if cleaned.startswith("--rounds "):
+        _, _, suffix = cleaned.partition(" ")
+        count, _, objective_text = suffix.partition(" ")
+        if not count.isascii() or not count.isdigit() or len(count) > 5 or not 1 <= int(count) <= 10000:
+            return rejected("请输入 1 到 10000 之间的轮次上限。")
+        limit = int(count)
+        cleaned = objective_text.strip()
+        if not cleaned:
+            return rejected("请输入目标内容。")
+    action, _, rest = cleaned.partition(" ")
+    editing = action == "edit"
+    control = cleaned in ("pause", "resume", "clear")
+    if getattr(state, "_is_subagent_session", lambda _: False)(session_id):
+        return rejected("请在主会话管理目标。")
+    if (control or editing) and not existing:
+        return rejected("当前会话还没有目标。")
+    if cleaned == "clear":
+        store.clear(session_id)
+        if hasattr(state, "cancel_goal"):
+            state.cancel_goal(session_id)
+        return {"ok": True, "command": "goal", "message": "目标已清除。", "data": {"goal": None}}
+    if existing and existing.status == "achieved" and (control or editing):
+        return rejected("目标已完成，请创建新目标。")
+    if existing and not (editing or control) and existing.status != "achieved" and existing.id != "legacy":
+        return rejected("已有未完成目标，请用 /goal edit 修改。")
+    objective = rest.strip() if editing else existing.objective if control else cleaned
+    if not objective:
+        return rejected("请输入目标内容。")
+    status = existing.status if editing else "paused" if cleaned == "pause" else "active"
+    if limit and control:
+        return rejected("调整轮次请使用 /goal --rounds 数量 edit 目标内容。")
+    if cleaned == "pause" and existing.status != "active":
+        return rejected("只能暂停活跃目标。")
+    if cleaned == "resume" and existing.rounds >= existing.maxRounds:
+        return rejected("目标轮次已耗尽。")
+    store.set(session_id, objective, criteria=existing.criteria if editing or control else None,
+              status=status, max_rounds=limit, new=not (editing or control), blocker=existing.blocker if editing else None)
+    if cleaned == "pause" and hasattr(state, "cancel_goal"):
+        state.cancel_goal(session_id)
+    elif not editing and hasattr(state, "arm_goal"):
+        if limit or state.agent_for(session_id).current_model().provider != "mock" or cleaned == "resume":
+            state.arm_goal(session_id)
+    cleaned = objective
     return {
         "ok": True,
         "command": "goal",

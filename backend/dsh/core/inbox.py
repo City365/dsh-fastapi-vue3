@@ -149,6 +149,10 @@ class Inbox:
         self._parked: set[str] = set()
         if session is not None and hasattr(session, "events"):
             self.restore_claims(restore)
+            # Automatic prompts cannot carry continuation permission across a restart.
+            for message in self.next_turn + self.next_step:
+                if message.source.kind == "goal":
+                    self.remove(message.id)
             self._parked.update(
                 message.id for messages in self._queues.values() for message in messages
                 if message.source.kind != "schedule"

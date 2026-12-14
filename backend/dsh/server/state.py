@@ -54,6 +54,7 @@ from dsh.context.windows_standard_prompt import WindowsStandardPromptAssembler
 from dsh.credentials import CredentialStore
 from dsh.tools.fsio import atomic_write_text
 from dsh.goal import GoalStore, UpdateGoalTool
+from dsh.goal.store import CreateGoalTool, GetGoalTool
 from dsh.guard import RepeatToolReminder
 from dsh.interaction import AskUserQuestionManager, AskUserQuestionTool
 from dsh.jobs import JobListTool, JobManager, JobOutputTool, JobStopTool
@@ -82,6 +83,8 @@ from dsh.session.title_llm import LlmTitleProvider
 from dsh.session_query import SessionSearchIndex, SqliteSessionQueryEngine
 from dsh.skill import LoadSkillTool, SkillLoader, SkillTool, build_skill_pre_step_messages
 from dsh.spill import SpillStore
+from dsh.subagent.manager import ListAgentsTool, RelayTool, InterruptAgentTool
+from dsh.team.board import TeamTaskGetTool
 from dsh.subagent import (
     SUBAGENT_DELEGATION_CONTEXT,
     InvokeSubagentTool,
@@ -659,6 +662,8 @@ class AppState:
         self._pending: dict[str, bool] = {}
         self.permissions.set_session_resolver(self._resolve_session_for_permissions)
         self.team.set_root_resolver(self.root_session_id)
+        self.team.resolve_member = self.resolve_member
+        self.subagents.root_resolver = self.root_session_id
         if callable(getattr(self.pipeline, "set_policy_gate", None)):
             self.pipeline.set_policy_gate(self._enforce_tool_policy)
         if callable(getattr(self.loop, "set_session_hooks", None)):
@@ -742,6 +747,8 @@ class AppState:
             try:
                 sess = self.session(current)
             except Exception:  # noqa: BLE001 - unpersisted or synthetic session ids resolve to self
+                break
+            if sess.header.origin != "subagent":
                 break
             parent = getattr(sess.header, "parentSession", None)
             if not isinstance(parent, str) or not parent or parent in seen:
@@ -1305,6 +1312,8 @@ class AppState:
         self.projections.attach(session)
         if session.id not in self._bridged_sessions:
             self._bridged_sessions.add(session.id)
+            if session.header.origin != "subagent":
+                self.goals.attach(session)
             session.subscribe(lambda event: self.ctx.emit("session/event", {"session": session, "event": event}))
 
     def fork_session(
@@ -1336,6 +1345,10 @@ class AppState:
             )
         except ValueError as error:
             raise HarnessError(str(error), "INVALID_REQUEST") from error
+        if up_to_turn is None and up_to_seq is None:
+            goal = self.goals.get(session_id)
+            if goal:
+                self.goals.write(forked.id, goal)
         self._sessions[forked.id] = forked
         self._attach_session_hooks(forked)
         self.ctx.emit("sessions/changed", {"kind": "created", "sessionId": forked.id})
@@ -1380,7 +1393,8 @@ class AppState:
             except RuntimeError:
                 pass
         self.store.delete(session_id)
-        self.goals.clear(session_id)
+        self.goals.sessions.pop(session_id, None)
+        self.goals.clear(session_id, record=False)
         self.search_index.remove_session(session_id)
         self.ctx.emit("sessions/changed", {"kind": "deleted", "sessionId": session_id})
 
@@ -2133,6 +2147,9 @@ class AppState:
 
         def _notify_parent_settled(record: SubagentRecord) -> None:
             """Deliver a ``subagent-settled`` notice into the parent's ``next-step`` inbox (#21)."""
+            root = self.root_session_id(record.parentSession)
+            if root in self.goals.armed and not self.subagents.running_for_root(root):
+                self.start_turn(root)
             parent_agent = self._agents.get(record.parentSession)
             if parent_agent is None or getattr(parent_agent, "inbox", None) is None:
                 return
@@ -2262,6 +2279,49 @@ class AppState:
             endedAt=ended_at,
         )
 
+    def agent_roster(self, sid: str) -> list[dict[str, Any]]:
+        root = self.root_session_id(sid)
+        task = self._tasks.get(root)
+        roster = [{"sessionId": root, "name": "lead", "parentSession": None,
+                   "description": "root agent", "status": "running" if task and not task.done() else "inactive"}]
+        seen = {root}
+        by_parent: dict[str, list[str]] = {}
+        for summary in self.store.list(limit=sys.maxsize):
+            if summary.origin == "subagent" and summary.parentSession:
+                by_parent.setdefault(summary.parentSession, []).append(summary.id)
+        for parent in roster:
+            pid = parent["sessionId"]
+            live = {r.sessionId or r.id: r for r in self.subagents.list(pid)}
+            for child in dict.fromkeys([*by_parent.get(pid, []), *live]):
+                if child in seen:
+                    continue
+                seen.add(child)
+                row = live.get(child) or self._restore_child_record(pid, child)
+                if row:
+                    prefix = "" if pid == root else parent["name"] + "/"
+                    roster.append({"sessionId": child, "name": prefix + row.role,
+                                   "parentSession": pid, "description": row.role,
+                                   "status": "running" if row.status == "running" else "inactive"})
+        # A duplicate role is not an address. Fall back to the durable id.
+        names: set[str] = set()
+        duplicates = set()
+        for item in roster:
+            if item["name"] in names:
+                duplicates.add(item["name"])
+            names.add(item["name"])
+        for item in roster[1:]:
+            if item["name"] in duplicates:
+                item["name"] = item["sessionId"]
+        return roster
+
+    def resolve_member(self, sid: str, name: str) -> str:
+        if name == sid:
+            return sid
+        matches = [a["sessionId"] for a in self.agent_roster(sid) if name in (a["name"], a["sessionId"])]
+        if len(matches) != 1:
+            raise HarnessError("成员不存在或重名，请用 list_agents 核对会话 ID", "INVALID_REQUEST")
+        return matches[0]
+
     def list_subagents(self, parent_session_id: str) -> list[dict[str, Any]]:
         """List live + persisted child subagent records for ``parent_session_id``."""
         by_id: dict[str, dict[str, Any]] = {}
@@ -2307,12 +2367,14 @@ class AppState:
         :param mode: ``"next-turn"`` queues a new turn; ``"next-step"`` steers a running turn.
         :returns: the one-based turn index the message will run in.
         """
+        header = self.session(session_id).header
+        if header.origin == "subagent" and header.parentSession:
+            self.subagents.check_resume(header.parentSession, session_id)
         agent = self.agent_for(session_id)
         if mode == "next-step" and callable(getattr(agent, "enqueue_step", None)):
             agent.enqueue_step(message)
         else:
             agent.enqueue(message)
-        header = self.session(session_id).header
         if header.origin == "subagent" and header.parentSession:
             self.subagents.wake_for_user(header.parentSession, session_id)
             return self.next_turn(session_id)
@@ -2380,6 +2442,63 @@ class AppState:
             self._drive(session_id, live), name=f"dsh-turn-{session_id}"
         )
 
+    def arm_goal(self, sid: str) -> None:
+        """Continuation permission belongs to this process, never to a restored log."""
+        if self._is_subagent_session(sid):
+            raise HarnessError("请在主会话推进目标", "INVALID_REQUEST")
+        if self.goals.get(sid) is None:
+            return
+        self.goals.armed.add(sid)
+        self.start_turn(sid)
+
+    def cancel_goal(self, sid: str) -> None:
+        self.goals.armed.discard(sid)
+        if sid in self.goals.attempts:
+            self.interrupt(sid)
+
+    async def _goal_round(self, sid: str, agent: Any) -> bool:
+        if sid not in self.goals.armed:
+            return False
+        goal = self.goals.get(sid)
+        if not goal or goal.status != "active":
+            self.goals.armed.discard(sid)
+            return False
+        if agent.inbox.next_turn:
+            # Cold manual queues are parked until a human actually sends.
+            self.goals.armed.discard(sid)
+            return False
+        if self.subagents.running_for_root(sid):
+            return False  # Last descendant settlement wakes the driver.
+        if goal.rounds >= goal.maxRounds:
+            self.goals.set(sid, goal.objective, criteria=goal.criteria, status="blocked", blocker="round-limit")
+            return False
+        session = self.session(sid)
+        start = len(session.events)
+        attempt = (goal.id, goal.revision)
+        self.goals.attempts[sid] = attempt
+        message = create_user_message(
+            [TextBlock(text=f"Goal round {goal.rounds + 1}/{goal.maxRounds}. Advance this objective: "
+                            f"{goal.objective}. When achieved, call update_goal with action complete, "
+                            f"goal_id {goal.id}, revision {goal.revision}. If blocked report a stable reason. "
+                            "Never change the goal. Respect all tool permissions.")],
+            source={"kind": "goal", "goalId": goal.id, "revision": goal.revision, "round": goal.rounds + 1},
+        )
+        try:
+            agent.enqueue(message)
+            await agent.run()
+        finally:
+            self.goals.attempts.pop(sid, None)
+            agent.inbox.remove(message.id)
+        events = session.events[start:]
+        admitted = any(e.type == "user/message" and e.data.id == message.id for e in events)
+        end = next((e.data.reason.kind for e in events if e.type == "turn/end"), None)
+        if not admitted or end != "completed":
+            latest = self.goals.get(sid)
+            if not latest or attempt == (latest.id, latest.revision):
+                self.goals.armed.discard(sid)
+        await asyncio.sleep(0)
+        return sid in self.goals.armed or bool(self._pending.get(sid))
+
     async def _drive(self, session_id: str, agent: Any) -> None:
         """Run turns until the inbox stays empty.
 
@@ -2394,13 +2513,20 @@ class AppState:
         try:
             while True:
                 self._pending.pop(session_id, None)
+                # A settlement notice is context for the next turn, never an
+                # independent paid request before an automatic round.
+                if session_id in self.goals.armed and not agent.inbox.can_claim("next-turn"):
+                    if not await self._goal_round(session_id, agent):
+                        break
+                    continue
                 await agent.run()
                 await self._maybe_generate_llm_title(session_id)
-                if not self._pending.get(session_id):
+                if not self._pending.get(session_id) and session_id not in self.goals.armed:
                     break
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - a failed turn is logged, the transport stays up
+            self.goals.armed.discard(session_id)
             logger.exception("agent run failed for session %s", session_id)
             self._pending.pop(session_id, None)
         finally:
@@ -2430,6 +2556,11 @@ class AppState:
         :param session_id: session to interrupt.
         """
         agent = self.agent_for(session_id)
+        self.goals.armed.discard(session_id)
+        if session_id in self.goals.attempts:
+            goal = self.goals.get(session_id)
+            if goal and goal.status == "active":
+                self.goals.set(session_id, goal.objective, criteria=goal.criteria, status="paused")
         cancel = getattr(agent, "cancel", None)
         if callable(cancel):
             self._pending.pop(session_id, None)
@@ -3243,6 +3374,10 @@ def build_state(home: Path | None = None) -> AppState:
         JobListTool(state.jobs),
         JobOutputTool(state.jobs),
         JobStopTool(state.jobs),
+        ListAgentsTool(state),
+        RelayTool(state),
+        InterruptAgentTool(state),
+        TeamTaskGetTool(state.team),
         InvokeSubagentTool(state.subagents),
         WaitAgentTool(state.subagents, agent_resolver=state.agent_for),
         SendAgentMessageTool(state.subagents),
@@ -3250,6 +3385,8 @@ def build_state(home: Path | None = None) -> AppState:
         TeamTaskCreateTool(state.team),
         TeamTaskUpdateTool(state.team),
         TeamTaskListTool(state.team),
+        GetGoalTool(state.goals),
+        CreateGoalTool(state.goals),
         UpdateGoalTool(state.goals),
         ScheduleTaskTool(state.schedules),
         SkillTool(state.skills),

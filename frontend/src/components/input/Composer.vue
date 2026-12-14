@@ -20,6 +20,7 @@ import { useContextPluginStore } from '@/stores/contextPlugin'
 import { sessionGoal, type SessionGoal } from '@/api/http'
 import { executeSlashCommand } from '@/api/phase4'
 import type { SessionContextDetailPayload } from '@/api/contextInsights'
+import AgentPanel from './AgentPanel.vue'
 import ModelPicker from './ModelPicker.vue'
 import { observeControlRow } from './controlRowLayout'
 import PermissionPresetPicker from '@/components/interaction/PermissionPresetPicker.vue'
@@ -86,6 +87,13 @@ watch(sessionId, () => {
 watch(running, (active) => {
   if (!active) void refreshGoal()
 })
+
+let goalTimer: number | undefined
+watch(() => goal.value?.armed, armed => {
+  window.clearInterval(goalTimer)
+  if (armed) goalTimer = window.setInterval(() => { if (!changingGoal.value) void refreshGoal() }, 1800)
+})
+onBeforeUnmount(() => window.clearInterval(goalTimer))
 
 async function changeGoal(action: 'pause' | 'resume' | 'clear'): Promise<void> {
   const sid = sessionId.value
@@ -843,12 +851,15 @@ function onKeydown(event: KeyboardEvent): void {
       </button>
     </div>
 
+    <AgentPanel v-if="sessionId" :key="sessionId" :sid="sessionId" />
     <div v-if="goal" class="composer__notice goal-bar">
       <span class="ellipsis" :title="goal.objective">
-        {{ goal.status === 'paused' ? '目标已暂停' : goal.status === 'achieved' ? '目标已完成' : '当前目标' }} · {{ goal.objective }}
+        {{ goal.status === 'paused' ? '目标已暂停' : goal.status === 'achieved' ? '目标已完成' :
+          goal.status === 'blocked' ? (goal.blocker === 'round-limit' ? '轮次耗尽' : '受阻 · ' + goal.blocker) :
+          goal.armed ? '自动推进中' : '等待启动' }} · {{ goal.rounds }}/{{ goal.maxRounds }} · {{ goal.objective }}
       </span>
-      <button type="button" :disabled="changingGoal" @click="changeGoal(goal.status === 'active' ? 'pause' : 'resume')">
-        {{ goal.status === 'active' ? '暂停目标' : '恢复目标' }}
+      <button v-if="goal.status !== 'achieved' && (goal.armed || goal.rounds < goal.maxRounds)" type="button" :disabled="changingGoal" @click="changeGoal(goal.armed ? 'pause' : 'resume')">
+        {{ goal.armed ? '暂停目标' : '恢复目标' }}
       </button>
       <button type="button" :disabled="changingGoal" @click="changeGoal('clear')">清除目标</button>
     </div>

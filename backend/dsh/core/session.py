@@ -62,6 +62,7 @@ from dsh.contracts.events import (
     EpochHeader,
     LlmRetryEvent,
     LlmRetryStartedEvent,
+    GoalChangeEvent,
     ImageOffloadEvent,
     PermissionPresetEvent,
     PluginRecordEvent,
@@ -124,6 +125,7 @@ _EVENT_CLASSES: dict[str, type[BaseModel]] = {
     "permission/preset": PermissionPresetEvent,
     "llm/retry": LlmRetryEvent,
     "llm/retry-started": LlmRetryStartedEvent,
+    "goal/change": GoalChangeEvent,
     "image/offload": ImageOffloadEvent,
 }
 

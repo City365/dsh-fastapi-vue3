@@ -577,6 +577,13 @@ class LlmRetryStartedEvent(_Event):
     data: LlmRetryStartedData
 
 
+class GoalChangeEvent(_Event):
+    """Durable goal revision in the alpha.3 session format."""
+
+    type: Literal["goal/change"] = "goal/change"
+    data: dict[str, Any]
+
+
 class PluginRecordEvent(_Event):
     """An experimental plugin record outside the core event map."""
 
@@ -660,6 +667,7 @@ SessionEvent = Annotated[
         PermissionPresetEvent,
         LlmRetryEvent,
         LlmRetryStartedEvent,
+        GoalChangeEvent,
     ],
     Field(discriminator="type"),
 ]
@@ -699,6 +707,7 @@ KNOWN_EVENT_TYPES: frozenset[str] = frozenset(
         "permission/preset",
         "llm/retry",
         "llm/retry-started",
+        "goal/change",
     }
 )
 """Every core event type; plugin records use the ``plugin:`` prefix."""

@@ -60,7 +60,7 @@ interface RequestOptions {
   signal?: AbortSignal
 }
 
-async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
   const { method = 'GET', body, signal } = options
   const form = body instanceof FormData
   let response: Response
@@ -291,7 +291,11 @@ export async function exportSessionJsonl(sessionId: string): Promise<{ filename:
 
 export interface SessionGoal {
   objective: string
-  status: 'active' | 'paused' | 'achieved'
+  status: 'active' | 'paused' | 'achieved' | 'blocked'
+  armed: boolean
+  blocker?: string
+  rounds: number
+  maxRounds: number
   updatedAt: number
 }
 

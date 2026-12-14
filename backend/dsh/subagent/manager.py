@@ -263,8 +263,22 @@ class SubagentManager:
 
         managed.task = asyncio.create_task(_run())
 
+    root_resolver: Callable[[str], str] | None = None
+
+    def running_for_root(self, sid: str) -> int:
+        return self._running_count_for_root(self._root_session_for(sid))
+
+    def check_resume(self, parent: str, child: str) -> None:
+        managed = self._resolve(parent, child)
+        if managed.task is not None and not managed.task.done():
+            return
+        if self.max_parallel is not None and self.running_for_root(parent) >= self.max_parallel:
+            raise HarnessError("子智能体并行数量已达上限", "SUBAGENT_CAPACITY_EXCEEDED")
+
     def _root_session_for(self, session_id: str) -> str:
         """Walk known parent links up to the root session owning this delegation tree."""
+        if self.root_resolver:
+            return self.root_resolver(session_id)
         current = session_id
         seen: set[str] = {current}
         while current in self._by_id:
@@ -365,6 +379,9 @@ class SubagentManager:
             for item in group.values():
                 if item.record.sessionId == agent_id:
                     return item
+        known = self._by_id.get(agent_id)
+        if known and self._root_session_for(parent_session) == self._root_session_for(known.record.parentSession):
+            return known
         # Cold recovery after process restart (matches 0.2.2-rc.5 manager.ts:1185 restoreTarget).
         if self._restorer is not None:
             restored = self._restorer(parent_session, agent_id)
@@ -372,7 +389,7 @@ class SubagentManager:
                 managed = _ManagedSubagent(restored)
                 if restored.status != "running":
                     managed.done.set()
-                self._by_parent.setdefault(parent_session, {})[restored.id] = managed
+                self._by_parent.setdefault(restored.parentSession, {})[restored.id] = managed
                 self._by_id[restored.id] = managed
                 return managed
         raise HarnessError(f'subagent "{agent_id}" not found', "SUBAGENT_NOT_FOUND")
@@ -435,6 +452,11 @@ class SubagentManager:
         if not message or not message.strip():
             raise HarnessError("message must be non-empty", "INVALID_REQUEST")
         managed = self._resolve(parent_session, agent_id)
+        self.check_resume(parent_session, agent_id)
+        if managed.record.sessionId == parent_session:
+            raise HarnessError("Cannot send a message to self", "INVALID_REQUEST")
+        if sender == "parent" and managed.record.parentSession != parent_session:
+            sender = parent_session
         entry = {
             "id": f"msg_{uuid.uuid4().hex[:8]}",
             "sender": sender,
@@ -461,6 +483,8 @@ class SubagentManager:
         """Cancel a running subagent and mark it stopped."""
         managed = self._resolve(parent_session, agent_id)
         record = managed.record
+        if record.parentSession != parent_session:
+            raise HarnessError("Only the direct parent may stop a child", "SUBAGENT_NOT_FOUND")
         if record.status == "running":
             record.status = "stopped"
             record.endedAt = _now_ms()
@@ -731,3 +755,72 @@ class StopAgentTool(ToolDefinition):
         agent_id = str(payload.get("agentId") or "")
         record = await self._manager.stop_agent(exec_ctx.session_id, agent_id)
         return {"subagent": record.to_dict()}
+
+
+class ListAgentsTool(ToolDefinition):
+    name = "list_agents"
+    description = "List the lead and delegated agents. Use sessionId for delegation and team task ownership."
+    parameters = {"type": "object", "properties": {}}
+
+    def __init__(self, host: Any) -> None:
+        self.host = host
+
+    async def execute(self, args: Any, exec_ctx: ToolRunContext) -> dict[str, Any]:
+        manager = self.host.subagents
+        return {"agents": self.host.agent_roster(exec_ctx.session_id),
+                "running": manager.running_for_root(exec_ctx.session_id), "limit": manager.max_parallel}
+
+    def is_concurrency_safe(self, args: Any) -> bool:
+        return True
+
+
+class RelayTool(ToolDefinition):
+    """Same-tree relay into the recipient's durable inbox."""
+
+    name = "send_message"
+    description = "Send a message to another agent by list_agents name or session id. Returns acceptance only."
+    parameters = {"type": "object", "properties": {"agent": {"type": "string"},
+                  "message": {"type": "string"}}, "required": ["agent", "message"]}
+
+    def __init__(self, host: Any) -> None:
+        self.host = host
+
+    def target(self, caller: str, address: str) -> str:
+        target = self.host.resolve_member(caller, address)
+        if target == caller:
+            raise HarnessError("Cannot target yourself", "INVALID_REQUEST")
+        return target
+
+    async def execute(self, args: Any, exec_ctx: ToolRunContext) -> dict[str, Any]:
+        from dsh.contracts import TextBlock, create_user_message
+
+        caller = exec_ctx.session_id
+        target = self.target(caller, args["agent"])
+        if not args["message"].strip():
+            raise HarnessError("Message cannot be empty", "INVALID_REQUEST")
+        message = create_user_message([TextBlock(text=args["message"])],
+                                      source={"kind": "agent-message", "senderSessionId": caller})
+        recipient = self.host.agent_for(target)
+        mode = "next-step" if recipient.status_frame()["state"] == "running" else "next-turn"
+        self.host.enqueue(target, message, mode=mode)
+        return {"messageId": message.id}
+
+
+class InterruptAgentTool(RelayTool):
+    name = "interrupt_agent"
+    description = "Interrupt a descendant's active turn without removing it or its own descendants."
+    parameters = {"type": "object", "properties": {"agent": {"type": "string"}}, "required": ["agent"]}
+
+    async def execute(self, args: Any, exec_ctx: ToolRunContext) -> dict[str, Any]:
+        caller = exec_ctx.session_id
+        target = self.target(caller, args["agent"])
+        parent = self.host.session(target).header.parentSession
+        ancestors = set()
+        while parent and parent not in ancestors:
+            if parent == caller:
+                direct = self.host.session(target).header.parentSession
+                await self.host.subagents.stop_agent(direct, target)
+                return {"accepted": True}
+            ancestors.add(parent)
+            parent = self.host.session(parent).header.parentSession
+        raise HarnessError("Only an ancestor may interrupt this agent", "INVALID_REQUEST")

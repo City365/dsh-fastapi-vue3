@@ -140,6 +140,13 @@ class _SourceBase(_Open):
     """A message source tag."""
 
 
+class GoalSource(_SourceBase):
+    kind: Literal["goal"] = "goal"
+    goalId: str
+    revision: int
+    round: int
+
+
 class UserSource(_SourceBase):
     """Content typed by a human."""
 
@@ -257,6 +264,7 @@ class ScheduleSource(_SourceBase):
 MessageSource = Annotated[
     Union[
         UserSource,
+        GoalSource,
         ModelSource,
         ToolSource,
         SystemPromptSource,
