@@ -107,6 +107,12 @@ class GoalStore:
 
     def __init__(self, home: Path) -> None:
         self._dir = Path(home) / "goals"
+        self._sessions = Path(home) / "sessions"
+
+    def _legacy_path(self, session_id: str) -> Path | None:
+        if session_id in ("", ".", "..") or _safe_filename(session_id) != session_id:
+            return None
+        return self._sessions / session_id / "goal.txt"
 
     def _path(self, session_id: str) -> Path:
         return self._dir / f"{_safe_filename(session_id)}.json"
@@ -115,7 +121,13 @@ class GoalStore:
         """Return the stored goal for ``session_id``, or ``None`` if unset."""
         path = self._path(session_id)
         if not path.is_file():
-            return None
+            legacy = self._legacy_path(session_id)
+            if legacy is None or not legacy.is_file():
+                return None
+            objective = legacy.read_text(encoding="utf-8").strip()
+            if not objective:
+                return None
+            return GoalState(objective=objective, updatedAt=legacy.stat().st_mtime_ns // 1_000_000)
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
@@ -145,11 +157,12 @@ class GoalStore:
             elif isinstance(item, dict):
                 normalized.append(GoalCriterion.from_dict(item))
 
+        previous = self.get(session_id)
         state = GoalState(
+            updatedAt=max(_now_ms(), previous.updatedAt + 1 if previous else 0),
             objective=objective.strip(),
             criteria=normalized,
             status=status,  # type: ignore[arg-type]
-            updatedAt=_now_ms(),
         )
         self._dir.mkdir(parents=True, exist_ok=True)
         path = self._path(session_id)
@@ -161,10 +174,27 @@ class GoalStore:
     def clear(self, session_id: str) -> bool:
         """Delete a session's stored goal file if present."""
         path = self._path(session_id)
+        legacy = self._legacy_path(session_id)
+        removed = False
+        if legacy is not None and legacy.is_file():
+            legacy.unlink()
+            removed = True
         if path.is_file():
             path.unlink()
-            return True
-        return False
+            removed = True
+        return removed
+
+    def context(self, session_id: str) -> str | None:
+        """Render user-level session context for the next model request."""
+        goal = self.get(session_id)
+        if goal is None:
+            return None
+        if goal.status != "active":
+            return f"Session goal is {goal.status}. Do not continue the earlier objective."
+        return "Current user goal and success criteria: " + json.dumps(
+            {"objective": goal.objective, "criteria": [item.to_dict() for item in goal.criteria]},
+            ensure_ascii=False,
+        )
 
 
 class UpdateGoalTool(ToolDefinition):

@@ -157,6 +157,7 @@ class WindowsStandardContext:
         parent: Session | None,
         tool_names: set[str],
         first_attempt: bool,
+        goal: str | None = None,
     ) -> list[UserMessage]:
         """Return only new or superseding contributions in request order."""
         state = self._state.state_of(session)
@@ -186,6 +187,8 @@ class WindowsStandardContext:
                 + json.dumps(str(self._implementation), ensure_ascii=False) + ".",
             ),
         )
+        if goal:
+            sections += (ContextSection(name="goal:current", text=goal),)
         web_url = self._public_url or self._listener_url
         if web_url is not None:
             sections += (ContextSection(

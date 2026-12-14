@@ -434,16 +434,42 @@ export const useSessionStore = defineStore('session', () => {
   // Session list
   // -------------------------------------------------------------------------
 
+  const hasMoreSessions = ref(false)
+  const pageSize = 50
+  let requestedCount = pageSize
+  let sessionListRequest = 0
+
   async function refreshSessions(): Promise<void> {
+    const requestId = ++sessionListRequest
     sessionsLoading.value = true
     sessionsError.value = null
     try {
-      sessions.value = await listSessions({ limit: 50, offset: 0 })
+      // Rebuild the loaded prefix so inserts and deletes cannot shift page boundaries.
+      const rows = new Map<string, SessionSummary>()
+      let offset = 0
+      while (offset <= requestedCount) {
+        const limit = Math.min(200, requestedCount + 1 - offset)
+        const page = await listSessions({ limit, offset })
+        if (requestId !== sessionListRequest) return
+        for (const row of page) rows.set(row.id, row)
+        offset += page.length
+        if (page.length < limit) break
+      }
+      hasMoreSessions.value = rows.size > requestedCount
+      sessions.value = Array.from(rows.values()).slice(0, requestedCount)
     } catch (cause) {
-      sessionsError.value = cause instanceof Error ? cause.message : String(cause)
+      if (requestId === sessionListRequest) {
+        sessionsError.value = cause instanceof Error ? cause.message : String(cause)
+      }
     } finally {
-      sessionsLoading.value = false
+      if (requestId === sessionListRequest) sessionsLoading.value = false
     }
+  }
+
+  async function loadMoreSessions(): Promise<void> {
+    if (sessionsLoading.value || !hasMoreSessions.value) return
+    requestedCount = sessions.value.length + pageSize
+    await refreshSessions()
   }
 
   let sessionsRefreshTimer: ReturnType<typeof setTimeout> | null = null
@@ -1180,6 +1206,8 @@ export const useSessionStore = defineStore('session', () => {
   return {
     sessions,
     sessionsLoading,
+    hasMoreSessions,
+    loadMoreSessions,
     sessionsError,
     draftPrompt,
     draftPreset,

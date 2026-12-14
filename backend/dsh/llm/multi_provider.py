@@ -58,6 +58,7 @@ from ..contracts.messages import (
     AssistantMessage,
     ContentBlock,
     DeveloperMessage,
+    FileBlock,
     ImageAttachmentRef,
     ImageBlock,
     Message,
@@ -82,7 +83,7 @@ from .deepseek import (
 from .runtime import LlmRuntime
 from .schema_wire import to_openai_parameters
 from .sse import SseParser
-from .translate import validate_tool_call_pairing
+from .translate import ImageResolver, file_handle_text, validate_tool_call_pairing
 
 __all__ = [
     "ANTHROPIC_DEFAULT_BASE_URL",
@@ -243,8 +244,7 @@ def _openai_user_content(
     blocks: Sequence[ContentBlock],
     image_resolver: Callable[[ImageAttachmentRef], str | None] | None,
 ) -> str | list[dict[str, Any]] | None:
-    has_image = any(isinstance(b, ImageBlock) for b in blocks)
-    if not has_image:
+    if not any(isinstance(b, (ImageBlock, FileBlock)) for b in blocks):
         text = extract_text_content(list(blocks), separator="\n", trim=True)
         return text if text != "" else None
 
@@ -253,6 +253,8 @@ def _openai_user_content(
         if isinstance(block, TextBlock):
             if block.text != "":
                 parts.append({"type": "text", "text": block.text})
+        elif isinstance(block, FileBlock):
+            parts.append({"type": "text", "text": file_handle_text(block)})
         elif isinstance(block, ImageBlock):
             extracted = _extract_image_base64(block, image_resolver)
             if extracted is not None:
@@ -745,6 +747,8 @@ def _anthropic_content_blocks(
         if isinstance(block, TextBlock):
             if block.text != "":
                 wire.append({"type": "text", "text": block.text})
+        elif isinstance(block, FileBlock):
+            wire.append({"type": "text", "text": file_handle_text(block)})
         elif isinstance(block, ImageBlock):
             extracted = _extract_image_base64(block, image_resolver)
             if extracted is not None:
@@ -1379,6 +1383,9 @@ class ProviderProfile:
             if isinstance(item, str) and item.strip():
                 models.append({"id": item.strip(), "name": item.strip()})
             elif isinstance(item, dict) and item.get("id"):
+                window = item.get("contextWindow")
+                if window is not None and (type(window) is not int or window <= 0):
+                    raise HarnessError("contextWindow must be a positive integer", "INVALID_PROVIDER_PROFILE")
                 models.append(dict(item))
             else:
                 raise HarnessError(
@@ -1423,10 +1430,12 @@ class MultiProviderManager:
         credential_store: Any = None,
         *,
         client: httpx.AsyncClient | None = None,
+        image_resolver: ImageResolver | None = None,
     ) -> None:
         self._runtime = llm_runtime
         self._credentials = credential_store
         self._client = client
+        self._image_resolver = image_resolver
         self._managed: dict[str, _ManagedEntry] = {}
 
     @property
@@ -1456,6 +1465,7 @@ class MultiProviderManager:
                 base_url=profile.base_url,
                 api_key=api_key,
                 models=models,
+                image_resolver=self._image_resolver,
                 client=self._client,
             )
         if profile.protocol == "deepseek":
@@ -1463,6 +1473,7 @@ class MultiProviderManager:
                 api_key=api_key if api_key is not None else "",
                 base_url=profile.base_url,
                 models=models if models else None,
+                image_resolver=self._image_resolver,
                 client=self._client,
             )
             adapter.provider = profile.id
@@ -1476,10 +1487,16 @@ class MultiProviderManager:
             base_url=profile.base_url,
             api_key=api_key,
             models=models,
+            image_resolver=self._image_resolver,
             client=self._client,
         )
 
-    def reload(self, profiles: Sequence[dict[str, Any] | ProviderProfile]) -> list[str]:
+    def reload(
+        self,
+        profiles: Sequence[dict[str, Any] | ProviderProfile],
+        *,
+        persist: Callable[[], None] | None = None,
+    ) -> list[str]:
         """Replace all manager-owned provider registrations with ``profiles``.
 
         Validates every profile first, disposes previous manager-owned
@@ -1501,24 +1518,22 @@ class MultiProviderManager:
             seen_ids.add(profile.id)
             parsed.append(profile)
 
-        # Dispose previous managed registrations before registering the replacement set.
+        prepared = [(profile, self._build_adapter(profile)) for profile in parsed]
+        previous = list(self._managed.values())
         self.dispose()
-
-        registered: list[_ManagedEntry] = []
         try:
-            for profile in parsed:
-                adapter = self._build_adapter(profile)
-                disposer = self._runtime.register(adapter)
-                entry = _ManagedEntry(profile=profile, adapter=adapter, dispose=disposer)
-                registered.append(entry)
-                self._managed[profile.id] = entry
+            for profile, adapter in prepared:
+                dispose = self._runtime.register(adapter)
+                self._managed[profile.id] = _ManagedEntry(profile, adapter, dispose)
+            if persist is not None:
+                persist()
         except BaseException:
-            for entry in reversed(registered):
-                entry.dispose()
-                self._managed.pop(entry.profile.id, None)
+            self.dispose()
+            for entry in previous:
+                entry.dispose = self._runtime.register(entry.adapter)
+                self._managed[entry.profile.id] = entry
             raise
-
-        return [entry.profile.id for entry in registered]
+        return self.registered_ids
 
     def refresh_credentials(self) -> None:
         """Re-resolve ``apiKeyRef`` for every managed adapter and update it in place."""

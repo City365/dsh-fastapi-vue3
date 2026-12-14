@@ -156,3 +156,31 @@ def test_plain_text_messages_remain_string_content() -> None:
     )
     wire = translate(opts)
     assert wire == [{"role": "user", "content": "plain hello"}]
+
+
+def test_profile_routes_keep_uploaded_image_bytes_and_file_handle_after_restart(tmp_path: Path) -> None:
+    from dsh.contracts.messages import FileAttachmentRef, FileBlock
+
+    state = build_state(tmp_path)
+    record = state.attachments.save(_PNG_1X1, "upload.png", "image/png")
+    file = state.attachments.save(b"notes", "notes.txt", "text/plain")
+    message = create_user_message([
+        ImageBlock(attachment=ImageAttachmentRef(**record.to_dict())),
+        FileBlock(attachment=FileAttachmentRef(attachmentId=file.attachmentId, name=file.name, bytes=file.bytes)),
+    ])
+    protocols = ("openai", "anthropic", "deepseek")
+    state.update_provider_profiles([
+        {"id": "test-" + protocol, "protocol": protocol, "models": ["vision"]} for protocol in protocols
+    ])
+    state.close()
+    state = build_state(tmp_path)
+    try:
+        for protocol in protocols:
+            provider = "test-" + protocol
+            adapter = state.llm.adapter_for(provider)
+            options = GenerateOptions(provider=provider, model="vision", messages=[message.model_dump(mode="json")])
+            body = adapter._request_body(options) if protocol == "deepseek" else adapter.build_request_body(options)
+            assert _PNG_1X1_B64 in str(body)
+            assert "notes.txt" in str(body)
+    finally:
+        state.close()

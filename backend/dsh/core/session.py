@@ -644,6 +644,7 @@ class SessionStore(Protocol):
         title: str | None = None,
         header_meta: dict[str, Any] | None = None,
         initial_events: Sequence[BaseModel] = (),
+        selected_route: dict[str, str] | None = None,
     ) -> Session:
         """Create and store a fresh session.
 
@@ -651,6 +652,7 @@ class SessionStore(Protocol):
         :param model: model identifier shown by the session list.
         :param title: display title.
         :param header_meta: additional header fields in camelCase.
+        :param selected_route: local model selection, excluded from portable JSONL.
         :param initial_events: a complete validated event prefix to publish with the header.
         :returns: the created session.
         """

@@ -74,13 +74,11 @@ async def post_message(
     blocks: list[Any] = []
     if text.strip():
         blocks.append(TextBlock(text=text))
-    attachment_store = getattr(state, "attachments", None)
     for aid in attachment_ids:
-        if attachment_store is None:
-            continue
-        meta = attachment_store.get_meta(aid)
-        if meta is None:
-            continue
+        try:
+            meta = state.attachments.require_available(aid)
+        except (HarnessError, OSError) as error:
+            raise HarnessError("附件缺失或不完整，请移除后重新上传。", "INVALID_MESSAGE") from error
         if meta.mediaType.startswith("image/"):
             blocks.append(
                 ImageBlock(

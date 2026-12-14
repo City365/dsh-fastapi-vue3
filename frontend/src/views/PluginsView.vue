@@ -1,20 +1,11 @@
 <script setup lang="ts">
-/**
- * Global Plugins (插件) full-canvas page — 1:1 Vue 3 port of DeepSeek Harness
- * `packages/client/ui-plugin-manager/src/client/PluginManagerPage.tsx`.
- *
- * Matches live original 3080 structure:
- * - Header: `插件` + `安装、启用和配置插件 ⓘ`, right-aligned `刷新` + black split `+ 添加插件 | ⌄`
- * - Default view (no redundant tabs/search):
- *   1. `内置插件配置` (4 clickable cards opening inline config pages with `< 插件` back nav & `保存`)
- *   2. `实验性插件` (6 cards with `实验性` pill + live Toggle switches)
- * - Conditional tabs (`已安装` / `连接器` / `发现`) appear when `连接器` or `自定义插件索引` is enabled,
- *   hosting live MCP connectors and discovered SKILL.md entries.
- */
+/** Built-in settings use the server. Only connector tab visibility is a browser preference. */
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { storeToRefs } from 'pinia'
 import {
+  builtinConfig,
+  type BuiltinConfig,
   deleteMcpServer,
   listMcpServers,
   listSkills,
@@ -31,12 +22,11 @@ import { useCatalogStore } from '@/stores/catalog'
 import { useContextPluginStore } from '@/stores/contextPlugin'
 import { usePluginHostStore } from '@/stores/pluginHost'
 import { useSessionStore } from '@/stores/session'
-import { useSettingsStore } from '@/stores/settings'
 import { useWorkspaceStore } from '@/stores/workspace'
 
-type BuiltinPluginId = 'subagent' | 'webSearch' | 'agentLoop' | 'terminal'
+type BuiltinPluginId = keyof BuiltinConfig
 type PluginDetailId = BuiltinPluginId | 'dsh-context'
-type PluginViewTab = 'installed' | 'connectors' | 'discover'
+type PluginViewTab = 'installed' | 'connectors'
 
 interface BuiltinPluginItem {
   readonly id: BuiltinPluginId
@@ -104,45 +94,11 @@ const EXPERIMENTAL_PLUGINS: readonly ExperimentalPluginItem[] = [
   {
     id: 'connectors',
     title: '连接器',
-    description: '在“插件”页新增“连接器”标签，可查看、安装和打开官方连接器。',
+    description: '显示 MCP 服务器管理和已发现技能。',
   },
 ]
 
 const EXP_STORAGE_KEY = 'dsh.plugins.experimental.v1'
-const CFG_STORAGE_KEY = 'dsh.plugins.builtinConfig.v1'
-
-interface BuiltinConfigState {
-  subagentMaxDepth: number
-  subagentMaxParallel: number
-  subagentModel: string
-  subagentAllowModelChoice: boolean
-  webSearchProvider: string
-  webFetchTimeoutSec: number
-  webFollowRedirects: boolean
-  loopMaxSteps: number
-  loopParallelTools: boolean
-  loopAutoCompact: boolean
-  terminalTimeoutSec: number
-  terminalMaxBytes: number
-  terminalMaxLines: number
-}
-
-const DEFAULT_CFG: BuiltinConfigState = {
-  subagentMaxDepth: 1,
-  subagentMaxParallel: 8,
-  subagentModel: 'inherit',
-  subagentAllowModelChoice: false,
-  webSearchProvider: 'builtin',
-  webFetchTimeoutSec: 30,
-  webFollowRedirects: true,
-  loopMaxSteps: 40,
-  loopParallelTools: true,
-  loopAutoCompact: true,
-  terminalTimeoutSec: 120,
-  terminalMaxBytes: 65536,
-  terminalMaxLines: 500,
-}
-
 function loadJson<T>(key: string, fallback: T): T {
   if (typeof window === 'undefined') return fallback
   try {
@@ -173,7 +129,6 @@ const sessionStore = useSessionStore()
 const externalInstalledPlugins = computed(() =>
   pluginHost.plugins.filter((p) => p.id !== 'dsh-context'),
 )
-const settingsStore = useSettingsStore()
 const workspaceStore = useWorkspaceStore()
 const { activeWorkspace } = storeToRefs(workspaceStore)
 
@@ -181,7 +136,7 @@ const activeDetail = ref<PluginDetailId | null>(null)
 const activeTab = ref<PluginViewTab>('installed')
 const infoOpen = ref(false)
 const addMenuOpen = ref(false)
-const openDropdown = ref<'subagentModel' | 'webSearchProvider' | 'contextRange' | null>(null)
+const openDropdown = ref<'subagentModel' | 'contextRange' | null>(null)
 const loading = ref(false)
 const toastText = ref<string | null>(null)
 
@@ -210,8 +165,11 @@ const experimentalEnabled = ref<Record<string, boolean>>(
   }),
 )
 
-const savedCfg = ref<BuiltinConfigState>(loadJson<BuiltinConfigState>(CFG_STORAGE_KEY, DEFAULT_CFG))
-const draftCfg = ref<BuiltinConfigState>({ ...savedCfg.value })
+const savedCfg = ref<BuiltinConfig | null>(null)
+const draftCfg = ref<BuiltinConfig | null>(null)
+const webProviders = ref<Awaited<ReturnType<typeof builtinConfig>>['webProviders']>({ search: [], fetch: [] })
+const savingConfig = ref(false)
+let detailRequest = 0
 
 // Live MCP connectors & Skills (shown in 连接器 / 发现 tabs & add modal)
 const mcpServers = ref<McpServerConfig[]>([])
@@ -233,7 +191,7 @@ const savingInstall = ref(false)
 const installError = ref<string | null>(null)
 
 const showTabs = computed(
-  () => Boolean(experimentalEnabled.value.connectors) || Boolean(experimentalEnabled.value['custom-market']),
+  () => Boolean(experimentalEnabled.value.connectors),
 )
 
 const detailDirty = computed(() => {
@@ -261,15 +219,10 @@ const currentContextRangeLabel = computed(
     '最近 7 天',
 )
 
-const modelOptions = computed(() => {
-  const list = [{ id: 'inherit', label: '与父 Agent 相同' }]
-  const current = settingsStore.model
-  if (current) list.push({ id: current, label: current })
-  for (const m of ['deepseek-chat', 'deepseek-reasoner', 'deepseek-flash']) {
-    if (!list.some((x) => x.id === m)) list.push({ id: m, label: m })
-  }
-  return list
-})
+const modelOptions = computed(() => [
+  { id: 'inherit', label: '与父 Agent 相同' },
+  ...catalogStore.models.map(m => ({ id: m.provider + '/' + m.id, label: m.provider + ' / ' + m.id })),
+])
 
 function showToast(msg: string): void {
   toastText.value = msg
@@ -278,30 +231,57 @@ function showToast(msg: string): void {
   }, 2600)
 }
 
-function openDetail(id: PluginDetailId): void {
+function adoptConfig(response: Awaited<ReturnType<typeof builtinConfig>>): void {
+  savedCfg.value = response.config
+  draftCfg.value = structuredClone(response.config)
+  webProviders.value = response.webProviders
+}
+
+async function openDetail(id: PluginDetailId): Promise<void> {
+  if (savingConfig.value) return
+  const request = ++detailRequest
   if (id === 'dsh-context') {
     draftContextCfg.value = { ...contextPlugin.config }
-    activeDetail.value = 'dsh-context'
+    activeDetail.value = id
     return
   }
-  draftCfg.value = { ...savedCfg.value }
-  activeDetail.value = id
+  try {
+    const response = await builtinConfig()
+    if (request !== detailRequest) return
+    adoptConfig(response)
+    activeDetail.value = id
+  } catch (error) {
+    if (request === detailRequest) showToast(error instanceof Error ? error.message : '读取配置失败')
+  }
 }
 
 function backToList(): void {
   activeDetail.value = null
+  openDropdown.value = null
 }
 
 async function saveDetailConfig(): Promise<void> {
-  if (activeDetail.value === 'dsh-context') {
-    await contextPlugin.saveConfig(draftContextCfg.value)
-    draftContextCfg.value = { ...contextPlugin.config }
-    showToast('上下文插件配置已保存')
-    return
+  const id = activeDetail.value
+  if (!id || savingConfig.value) return
+  savingConfig.value = true
+  try {
+    if (id === 'dsh-context') {
+      await contextPlugin.saveConfig(draftContextCfg.value)
+      draftContextCfg.value = { ...contextPlugin.config }
+    } else if (draftCfg.value && savedCfg.value) {
+      const before: Record<string, unknown> = savedCfg.value[id]
+      const changes = Object.fromEntries(
+        Object.entries(draftCfg.value[id]).filter(([key, value]) => before[key] !== value),
+      )
+      if (id === 'agentLoop' && changes.maxSteps === '') changes.maxSteps = null
+      adoptConfig(await builtinConfig({ [id]: changes }))
+    }
+    showToast('配置已保存并生效')
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : '配置保存失败')
+  } finally {
+    savingConfig.value = false
   }
-  savedCfg.value = { ...draftCfg.value }
-  saveJson(CFG_STORAGE_KEY, savedCfg.value)
-  showToast('配置已保存')
 }
 
 async function toggleContextPlugin(): Promise<void> {
@@ -314,7 +294,7 @@ function toggleExperimental(id: string): void {
   const next = !experimentalEnabled.value[id]
   experimentalEnabled.value = { ...experimentalEnabled.value, [id]: next }
   saveJson(EXP_STORAGE_KEY, experimentalEnabled.value)
-  if (!next && ((id === 'connectors' && activeTab.value === 'connectors') || (id === 'custom-market' && activeTab.value === 'discover'))) {
+  if (!next && ((id === 'connectors' && activeTab.value === 'connectors'))) {
     activeTab.value = 'installed'
   }
 }
@@ -361,20 +341,10 @@ function openInstallModal(mode: 'package' | 'mcp' = 'package'): void {
   installModalOpen.value = true
 }
 
-const WEB_SEARCH_OPTIONS = [
-  { id: 'builtin', label: '内置默认搜索' },
-  { id: 'duckduckgo', label: 'DuckDuckGo' },
-  { id: 'tavily', label: 'Tavily' },
-  { id: 'disabled', label: '禁用网页搜索' },
-] as const
-
-const currentSubagentModelLabel = computed(
-  () => modelOptions.value.find((o) => o.id === draftCfg.value.subagentModel)?.label ?? '与父 Agent 相同',
-)
-
-const currentWebSearchLabel = computed(
-  () => WEB_SEARCH_OPTIONS.find((o) => o.id === draftCfg.value.webSearchProvider)?.label ?? '内置默认搜索',
-)
+const currentSubagentModelLabel = computed(() => {
+  const selected = draftCfg.value?.subagent.defaultModel
+  return modelOptions.value.find(option => option.id === selected)?.label ?? selected
+})
 
 async function startCreatorMode(): Promise<void> {
   addMenuOpen.value = false
@@ -672,7 +642,7 @@ onBeforeUnmount(() => {
         </template>
 
         <!-- Subagent Config -->
-        <template v-else-if="activeDetail === 'subagent'">
+        <template v-else-if="activeDetail === 'subagent' && draftCfg">
           <section class="pm-cfg-section">
             <h2>运行限制</h2>
             <div class="pm-cfg-grid2">
@@ -682,7 +652,7 @@ onBeforeUnmount(() => {
                   <span class="pm-info-dot" title="允许子智能体继续派发子智能体的最大层级">i</span>
                 </span>
                 <input
-                  v-model.number="draftCfg.subagentMaxDepth"
+                  v-model.number="draftCfg.subagent.maxDepth"
                   type="number"
                   min="0"
                   max="8"
@@ -695,7 +665,7 @@ onBeforeUnmount(() => {
                   <span class="pm-info-dot" title="同一会话同时运行的子智能体最大数量">i</span>
                 </span>
                 <input
-                  v-model.number="draftCfg.subagentMaxParallel"
+                  v-model.number="draftCfg.subagent.maxParallel"
                   type="number"
                   min="1"
                   max="32"
@@ -730,12 +700,12 @@ onBeforeUnmount(() => {
                     :key="opt.id"
                     type="button"
                     class="pm-dd-item"
-                    :class="{ 'is-active': draftCfg.subagentModel === opt.id }"
+                    :class="{ 'is-active': draftCfg.subagent.defaultModel === opt.id }"
                     role="menuitem"
-                    @click="draftCfg.subagentModel = opt.id; openDropdown = null"
+                    @click="draftCfg.subagent.defaultModel = opt.id; openDropdown = null"
                   >
                     <span>{{ opt.label }}</span>
-                    <span v-if="draftCfg.subagentModel === opt.id">✓</span>
+                    <span v-if="draftCfg.subagent.defaultModel === opt.id">✓</span>
                   </button>
                 </div>
               </div>
@@ -750,9 +720,9 @@ onBeforeUnmount(() => {
                 type="button"
                 role="switch"
                 class="pm-switch"
-                :class="{ 'is-on': draftCfg.subagentAllowModelChoice }"
-                :aria-checked="draftCfg.subagentAllowModelChoice"
-                @click="draftCfg.subagentAllowModelChoice = !draftCfg.subagentAllowModelChoice"
+                :class="{ 'is-on': draftCfg.subagent.allowModelChoice }"
+                :aria-checked="draftCfg.subagent.allowModelChoice"
+                @click="draftCfg.subagent.allowModelChoice = !draftCfg.subagent.allowModelChoice"
               >
                 <span class="pm-switch-thumb" />
               </button>
@@ -761,77 +731,47 @@ onBeforeUnmount(() => {
         </template>
 
         <!-- Web Search Config -->
-        <template v-else-if="activeDetail === 'webSearch'">
+        <template v-else-if="activeDetail === 'webSearch' && draftCfg">
           <section class="pm-cfg-section">
             <h2>提供方设置</h2>
-            <div class="pm-cfg-row">
-              <div class="pm-cfg-row-info">
-                <div class="pm-cfg-row-title">网页搜索提供方</div>
-                <div class="pm-cfg-row-sub">执行 web_search 工具时使用的检索引擎。</div>
-              </div>
-              <div class="pm-dd-wrap">
-                <button
-                  type="button"
-                  class="pm-dd-trigger"
-                  :aria-expanded="openDropdown === 'webSearchProvider'"
-                  @click="openDropdown = openDropdown === 'webSearchProvider' ? null : 'webSearchProvider'"
-                >
-                  <span>{{ currentWebSearchLabel }}</span>
-                  <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
-                    <path d="M4.25 6.25 8 10l3.75-3.75" stroke-linecap="round" stroke-linejoin="round" />
-                  </svg>
-                </button>
-                <div v-if="openDropdown === 'webSearchProvider'" class="pm-dd-menu" role="menu">
-                  <button
-                    v-for="opt in WEB_SEARCH_OPTIONS"
-                    :key="opt.id"
-                    type="button"
-                    class="pm-dd-item"
-                    :class="{ 'is-active': draftCfg.webSearchProvider === opt.id }"
-                    role="menuitem"
-                    @click="draftCfg.webSearchProvider = opt.id; openDropdown = null"
-                  >
-                    <span>{{ opt.label }}</span>
-                    <span v-if="draftCfg.webSearchProvider === opt.id">✓</span>
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            <div class="pm-cfg-grid2" style="margin-top: 16px">
+            <div class="pm-cfg-grid2">
               <label class="pm-cfg-field">
-                <span class="pm-cfg-label">网页获取超时（秒）</span>
-                <input v-model.number="draftCfg.webFetchTimeoutSec" type="number" min="5" max="120" class="pm-cfg-input" />
+                <span class="pm-cfg-label">网页搜索提供方</span>
+                <select v-model="draftCfg.webSearch.searchProvider" class="pm-cfg-input">
+                  <option v-for="opt in webProviders.search" :key="opt.id" :value="opt.id">{{ opt.label }}</option>
+                </select>
+              </label>
+              <label class="pm-cfg-field">
+                <span class="pm-cfg-label">搜索结果上限</span>
+                <input v-model.number="draftCfg.webSearch.searchMaxResults" type="number" min="1" max="50" class="pm-cfg-input" />
+              </label>
+              <label class="pm-cfg-field">
+                <span class="pm-cfg-label">网页获取提供方</span>
+                <select v-model="draftCfg.webSearch.fetchProvider" class="pm-cfg-input">
+                  <option v-for="opt in webProviders.fetch" :key="opt.id" :value="opt.id">{{ opt.label }}</option>
+                </select>
+              </label>
+              <label class="pm-cfg-field">
+                <span class="pm-cfg-label">网页获取超时（毫秒）</span>
+                <input v-model.number="draftCfg.webSearch.fetchTimeoutMs" type="number" min="5000" max="120000" class="pm-cfg-input" />
               </label>
             </div>
           </section>
         </template>
 
         <!-- Agent Loop Config -->
-        <template v-else-if="activeDetail === 'agentLoop'">
+        <template v-else-if="activeDetail === 'agentLoop' && draftCfg">
           <section class="pm-cfg-section">
             <h2>调度与步数限制</h2>
             <div class="pm-cfg-grid2">
               <label class="pm-cfg-field">
                 <span class="pm-cfg-label">单轮最大推理步数</span>
-                <input v-model.number="draftCfg.loopMaxSteps" type="number" min="1" max="200" class="pm-cfg-input" />
+                <input v-model.number="draftCfg.agentLoop.maxSteps" type="number" min="1" max="500" placeholder="留空不限步数" class="pm-cfg-input" />
               </label>
-            </div>
-            <div class="pm-cfg-row" style="margin-top: 16px">
-              <div class="pm-cfg-row-info">
-                <div class="pm-cfg-row-title">允许并行派发工具调用</div>
-                <div class="pm-cfg-row-sub">同一推理步包含多个只读或独立工具调用时并发执行。</div>
-              </div>
-              <button
-                type="button"
-                role="switch"
-                class="pm-switch"
-                :class="{ 'is-on': draftCfg.loopParallelTools }"
-                :aria-checked="draftCfg.loopParallelTools"
-                @click="draftCfg.loopParallelTools = !draftCfg.loopParallelTools"
-              >
-                <span class="pm-switch-thumb" />
-              </button>
+              <label class="pm-cfg-field">
+                <span class="pm-cfg-label">并行工具调用上限</span>
+                <input v-model.number="draftCfg.agentLoop.maxParallelTools" type="number" min="1" max="32" class="pm-cfg-input" />
+              </label>
             </div>
             <div class="pm-cfg-row">
               <div class="pm-cfg-row-info">
@@ -842,9 +782,9 @@ onBeforeUnmount(() => {
                 type="button"
                 role="switch"
                 class="pm-switch"
-                :class="{ 'is-on': draftCfg.loopAutoCompact }"
-                :aria-checked="draftCfg.loopAutoCompact"
-                @click="draftCfg.loopAutoCompact = !draftCfg.loopAutoCompact"
+                :class="{ 'is-on': draftCfg.agentLoop.autoCompact }"
+                :aria-checked="draftCfg.agentLoop.autoCompact"
+                @click="draftCfg.agentLoop.autoCompact = !draftCfg.agentLoop.autoCompact"
               >
                 <span class="pm-switch-thumb" />
               </button>
@@ -853,28 +793,24 @@ onBeforeUnmount(() => {
         </template>
 
         <!-- Terminal Config -->
-        <template v-else-if="activeDetail === 'terminal'">
+        <template v-else-if="activeDetail === 'terminal' && draftCfg">
           <section class="pm-cfg-section">
             <h2>命令执行限制</h2>
             <div class="pm-cfg-grid2">
               <label class="pm-cfg-field">
-                <span class="pm-cfg-label">默认命令超时（秒）</span>
-                <input v-model.number="draftCfg.terminalTimeoutSec" type="number" min="5" max="3600" class="pm-cfg-input" />
+                <span class="pm-cfg-label">默认命令超时（毫秒）</span>
+                <input v-model.number="draftCfg.terminal.timeoutMs" type="number" min="1000" max="3600000" class="pm-cfg-input" />
               </label>
               <label class="pm-cfg-field">
                 <span class="pm-cfg-label">单次输出最大字节数</span>
-                <input v-model.number="draftCfg.terminalMaxBytes" type="number" min="1024" max="1048576" class="pm-cfg-input" />
-              </label>
-              <label class="pm-cfg-field">
-                <span class="pm-cfg-label">单次输出最大行数</span>
-                <input v-model.number="draftCfg.terminalMaxLines" type="number" min="50" max="5000" class="pm-cfg-input" />
+                <input v-model.number="draftCfg.terminal.maxOutputBytes" type="number" min="1024" max="1048576" class="pm-cfg-input" />
               </label>
             </div>
           </section>
         </template>
 
         <div class="pm-detail-foot">
-          <button type="button" class="pm-save-btn" :disabled="!detailDirty" @click="saveDetailConfig">
+          <button type="button" class="pm-save-btn" :disabled="!detailDirty || savingConfig" @click="saveDetailConfig">
             保存
           </button>
         </div>
@@ -978,7 +914,7 @@ onBeforeUnmount(() => {
                   </svg>
                   <span class="pm-add-menu-copy">
                     <span class="pm-add-menu-title">安装第三方插件</span>
-                    <span class="pm-add-menu-desc">支持 npm 包、Git 仓库和本地目录</span>
+                    <span class="pm-add-menu-desc">从本地插件目录安装</span>
                   </span>
                 </button>
                 <button type="button" class="pm-add-menu-item" role="menuitem" @click="startCreatorMode">
@@ -1029,17 +965,6 @@ onBeforeUnmount(() => {
             @click="activeTab = 'connectors'"
           >
             连接器
-          </button>
-          <button
-            v-if="experimentalEnabled['custom-market']"
-            type="button"
-            role="tab"
-            class="pm-seg-tab"
-            :class="{ 'is-active': activeTab === 'discover' }"
-            :aria-selected="activeTab === 'discover'"
-            @click="activeTab = 'discover'"
-          >
-            发现
           </button>
         </div>
 
@@ -1261,11 +1186,12 @@ onBeforeUnmount(() => {
                 <span class="pm-row-body">
                   <span class="pm-row-head">
                     <span class="pm-row-title">{{ exp.title }}</span>
-                    <span class="pm-beta-tag">实验性</span>
+                    <span class="pm-beta-tag">{{ exp.id === 'connectors' ? '实验性' : '尚未接入' }}</span>
                   </span>
                   <span class="pm-row-desc">{{ exp.description }}</span>
                 </span>
                 <button
+                  v-if="exp.id === 'connectors'"
                   type="button"
                   role="switch"
                   class="pm-switch"
@@ -1346,16 +1272,6 @@ onBeforeUnmount(() => {
           </section>
         </template>
 
-        <!-- Discover Tab when 自定义插件索引 is toggled ON -->
-        <template v-else>
-          <section class="pm-group">
-            <h2 class="pm-group-title">插件索引发现</h2>
-            <div class="pm-empty-card">
-              <span>通过“添加插件”输入 npm 包名、Git 仓库地址或本地插件目录，或添加 MCP 工具连接器。</span>
-              <button type="button" class="pm-btn-outline" @click="openInstallModal('package')">安装第三方插件</button>
-            </div>
-          </section>
-        </template>
       </div>
     </div>
 
@@ -1389,14 +1305,14 @@ onBeforeUnmount(() => {
           </div>
 
           <template v-if="installMode === 'package'">
-            <p class="pm-modal-hint">输入插件的包名、GitHub 仓库地址或本地目录路径。</p>
+            <p class="pm-modal-hint">输入含 dsh-plugin.json 或 package.json 的本地插件目录。</p>
             <label class="pm-cfg-field">
-              <span class="pm-cfg-label">包名或地址</span>
+              <span class="pm-cfg-label">本地目录路径</span>
               <input
                 v-model="installSpec"
                 type="text"
                 class="pm-cfg-input pm-mono"
-                placeholder="例如 dsh-plugin-whale-pet 或 https://github.com/author/dsh-plugin"
+                placeholder="例如 D:/plugins/my-plugin"
               />
             </label>
           </template>

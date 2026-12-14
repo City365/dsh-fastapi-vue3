@@ -302,8 +302,8 @@ class AttachmentStore:
             return None
         return AttachmentRecord.from_dict(raw)
 
-    def read_bytes(self, attachment_id: str) -> tuple[AttachmentRecord, bytes]:
-        """Read metadata and raw bytes for ``attachment_id``."""
+    def require_available(self, attachment_id: str) -> AttachmentRecord:
+        """Validate a message reference without loading the entire file."""
         self._validate_id(attachment_id)
         record = self.get_meta(attachment_id)
         if record is None:
@@ -313,12 +313,18 @@ class AttachmentStore:
                 details={"attachmentId": attachment_id},
             )
         blob_path = self._blob_path(attachment_id, record.ext)
-        if not blob_path.is_file():
+        if not blob_path.is_file() or blob_path.stat().st_size != record.bytes:
             raise HarnessError(
                 f'attachment "{attachment_id}" not found',
                 "ATTACHMENT_NOT_FOUND",
                 details={"attachmentId": attachment_id},
             )
+        return record
+
+    def read_bytes(self, attachment_id: str) -> tuple[AttachmentRecord, bytes]:
+        """Read metadata and raw bytes for ``attachment_id``."""
+        record = self.require_available(attachment_id)
+        blob_path = self._blob_path(attachment_id, record.ext)
         return record, blob_path.read_bytes()
 
     def to_data_url(self, attachment_id: str) -> str:

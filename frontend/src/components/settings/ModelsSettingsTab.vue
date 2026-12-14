@@ -65,6 +65,7 @@ const newProfile = reactive({
   baseUrl: 'https://api.openai.com/v1',
   apiKeyRef: 'OPENAI_API_KEY',
   modelsCsv: 'gpt-4o, gpt-4o-mini',
+  contextWindow: '',
 })
 const addingProfile = ref(false)
 
@@ -122,7 +123,9 @@ async function saveRoute(): Promise<void> {
   const ok = await settingsStore.save(patch)
   if (ok) {
     draft.apiKey = ''
-    saveNotice.value = '已保存并热生效'
+    saveNotice.value = provider.value === 'mock'
+      ? '设置已保存。默认模型仍为 Mock 离线演示，可选择上方模型后再次保存。'
+      : '已保存并热生效'
     void loadExtra()
   }
 }
@@ -131,7 +134,7 @@ async function clearApiKey(): Promise<void> {
   const ok = await settingsStore.save({ apiKey: '' })
   if (ok) {
     draft.apiKey = ''
-    saveNotice.value = '已清除 API 密钥'
+    saveNotice.value = apiKeySet.value ? '已清除手动输入的密钥，仍在使用凭据库或环境配置' : '已清除 API 密钥'
   }
 }
 
@@ -161,6 +164,12 @@ async function addProfile(): Promise<void> {
     .split(/[,，\n]/u)
     .map((s) => s.trim())
     .filter((s) => s.length > 0)
+  const windowText = newProfile.contextWindow.trim()
+  const contextWindow = Number(windowText)
+  if (windowText && (!Number.isSafeInteger(contextWindow) || contextWindow <= 0)) {
+    extraError.value = '上下文窗口需填写正整数'
+    return
+  }
   const nextList: ProviderProfileInput[] = [
     ...profiles.value.map((p) => ({
       id: p.id,
@@ -176,7 +185,10 @@ async function addProfile(): Promise<void> {
       protocol: newProfile.protocol,
       baseUrl: newProfile.baseUrl.trim(),
       apiKeyRef: newProfile.apiKeyRef.trim() || undefined,
-      models: models.length > 0 ? models : [id],
+      models: (models.length > 0 ? models : [id]).map(modelId => ({
+        id: modelId,
+        contextWindow: contextWindow || undefined,
+      })),
     },
   ]
   try {
@@ -185,6 +197,7 @@ async function addProfile(): Promise<void> {
     addingProfile.value = false
     newProfile.id = ''
     newProfile.name = ''
+    newProfile.contextWindow = ''
     extraNotice.value = `已添加提供商「${id}」并刷新模型目录`
   } catch (err) {
     extraError.value = err instanceof Error ? err.message : String(err)
@@ -222,7 +235,7 @@ async function saveCredentialValue(refName: string, value: string): Promise<void
     editingCredValue.value = ''
     newCredRef.value = ''
     newCredValue.value = ''
-    await loadExtra()
+    await Promise.all([loadExtra(), settingsStore.load()])
     extraNotice.value = `凭据 ${refName} 已写入本地存储`
   } catch (err) {
     extraError.value = err instanceof Error ? err.message : String(err)
@@ -233,7 +246,7 @@ async function removeCredentialValue(refName: string): Promise<void> {
   extraError.value = null
   try {
     await deleteCredential(refName)
-    await loadExtra()
+    await Promise.all([loadExtra(), settingsStore.load()])
     extraNotice.value = `已清除凭据 ${refName}`
   } catch (err) {
     extraError.value = err instanceof Error ? err.message : String(err)
@@ -269,7 +282,7 @@ onMounted(() => {
           autocomplete="off"
         />
         <span v-if="apiKeySet" class="key-hint key-hint--ok">
-          已检测到有效密钥（{{ apiKeyMasked ?? '已配置' }}），留空保持不变。
+          已配置密钥（{{ apiKeyMasked ?? '已配置' }}），留空保持不变。
           <button type="button" class="text-action" @click="clearApiKey">清除</button>
         </span>
         <span v-else class="key-hint key-hint--warn">
@@ -431,6 +444,11 @@ onMounted(() => {
       <label class="field">
         <span class="field__label">模型列表（逗号分隔）</span>
         <input v-model="newProfile.modelsCsv" class="field__input" placeholder="gpt-4o, gpt-4o-mini" />
+      </label>
+      <label class="field">
+        <span class="field__label">上述模型的上下文窗口（tokens，可选）</span>
+        <input v-model="newProfile.contextWindow" class="field__input" inputmode="numeric" placeholder="按模型规格填写" />
+        <span class="key-hint">缺少窗口信息时，系统可能跳过自动压缩。</span>
       </label>
       <div class="editor-footer">
         <button type="button" class="dsh-btn" @click="addingProfile = false">取消</button>

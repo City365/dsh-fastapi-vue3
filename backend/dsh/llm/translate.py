@@ -10,8 +10,8 @@ signatures). The OpenAI chat protocol has:
 ``system``/``user``/``assistant``/``tool`` roles, an assistant ``tool_calls``
 array, and one ``tool`` message per call id. Reasoning blocks are never re-sent
 (the provider does not accept prior reasoning), developer messages collapse into
-plain ``system`` messages, and image/file blocks degrade to their durable handle
-text because the port has no attachment store yet.
+plain ``system`` messages, and image blocks carry resolved data URLs when available.
+Generic files contribute their name and size.
 """
 
 from __future__ import annotations
@@ -48,6 +48,12 @@ ImageResolver = Callable[[ImageAttachmentRef], str | None]
 
 _JOIN = "\n\n"
 _MESSAGE: TypeAdapter[Message] = TypeAdapter(Message)
+
+
+def file_handle_text(block: FileBlock) -> str:
+    """Keep the file reference visible even on text-only transports."""
+    ref = block.attachment
+    return f"[file: {ref.name} ({ref.bytes} bytes)]"
 
 
 def _image_handle_text(block: ImageBlock) -> str:
@@ -97,8 +103,7 @@ def _multimodal_parts(
                     if data_url:
                         parts.append({"type": "image_url", "image_url": {"url": data_url}})
         elif isinstance(block, FileBlock):
-            ref = block.attachment
-            parts.append({"type": "text", "text": f"[file: {ref.name} ({ref.bytes} bytes)]"})
+            parts.append({"type": "text", "text": file_handle_text(block)})
     return parts
 
 

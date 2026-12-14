@@ -175,6 +175,7 @@ class JsonlSessionStore:
         self._writers: dict[str, Any] = {}
         self._sessions: dict[str, Session] = {}
         self._models: dict[str, str] = {}
+        self._routes: dict[str, dict[str, str]] = {}
         self._turn_counts: dict[str, int] = {}
 
     # -- paths ------------------------------------------------------------
@@ -308,6 +309,7 @@ class JsonlSessionStore:
         title: str | None = None,
         header_meta: dict[str, Any] | None = None,
         initial_events: Sequence[BaseModel] = (),
+        selected_route: dict[str, str] | None = None,
     ) -> Session:
         """Create and store a fresh session with a TS-compliant Line-1 header.
 
@@ -315,6 +317,7 @@ class JsonlSessionStore:
         :param model: model identifier shown by the session list.
         :param title: optional display title.
         :param header_meta: additional header fields in camelCase.
+        :param selected_route: local model selection, excluded from portable JSONL.
         :param initial_events: a complete event prefix to publish with the header.
         :returns: the created session with its log initialized.
         """
@@ -337,8 +340,10 @@ class JsonlSessionStore:
                 for row in rows:
                     writer.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
             self._write_meta(session, model=model, turn_count=turn_count,
-                             event_count=len(initial_events), directory=staged)
+                             event_count=len(initial_events), directory=staged, selected_route=selected_route)
             staged.rename(directory)
+        if selected_route:
+            self._routes[session.id] = selected_route
         self._models[session.id] = model
         self._turn_counts[session.id] = turn_count
         self._attach(session)
@@ -410,6 +415,7 @@ class JsonlSessionStore:
         self._detach(session_id)
         self._sessions.pop(session_id, None)
         self._models.pop(session_id, None)
+        self._routes.pop(session_id, None)
         self._turn_counts.pop(session_id, None)
         shutil.rmtree(directory)
 
@@ -457,18 +463,28 @@ class JsonlSessionStore:
             self._detach(session_id)
         self._sessions.clear()
         self._models.clear()
+        self._routes.clear()
         self._turn_counts.clear()
 
-    def set_model(self, session_id: str, model: str) -> None:
-        """Persist one session's selected model id in its sidecar metadata."""
+    def selected_route(self, session_id: str) -> dict[str, str] | None:
+        """Return a local selection even before its first request is logged."""
+        return self._routes.get(session_id)
+
+    def set_model(self, session_id: str, model: str, *, route: dict[str, str] | None = None) -> None:
+        """Persist a local selection before publishing it to the live agent."""
         session = self.get(session_id)
-        self._models[session_id] = model
         self._write_meta(
             session,
             model=model,
             turn_count=self._turn_counts.get(session_id, 0),
             event_count=len(session.events),
+            selected_route=route or {},
         )
+        self._models[session_id] = model
+        if route:
+            self._routes[session_id] = route
+        else:
+            self._routes.pop(session_id, None)
 
     # -- header & metadata ------------------------------------------------
 
@@ -492,6 +508,7 @@ class JsonlSessionStore:
         event_count: int,
         updated_at: int | None = None,
         directory: Path | None = None,
+        selected_route: dict[str, str] | None = None,
     ) -> None:
         log_path = directory / _LOG_FILE if directory is not None else self._existing_log_path(session.id)
         stat_result = log_path.stat() if log_path is not None and log_path.is_file() else None
@@ -508,6 +525,9 @@ class JsonlSessionStore:
             "eventCount": event_count,
             "updatedAt": effective_updated,
         }
+        route = selected_route if selected_route is not None else self._routes.get(session.id)
+        if route:
+            record["selectedRoute"] = route
         if stat_result is not None:
             record["logMtimeNs"] = stat_result.st_mtime_ns
             record["logSize"] = stat_result.st_size
@@ -583,6 +603,11 @@ class JsonlSessionStore:
                 f'session "{session_id}" header carries mismatched id "{header.id}"'
             )
 
+        route = meta.get("selectedRoute")
+        if isinstance(route, dict) and all(isinstance(route.get(k), str) and route[k] for k in ("provider", "model")):
+            self._routes[session_id] = {
+                key: route[key] for key in ("provider", "model", "reasoningEffort") if isinstance(route.get(key), str)
+            }
         model = meta.get("model") if isinstance(meta.get("model"), str) else None
         if model is None:
             for event in reversed(events):

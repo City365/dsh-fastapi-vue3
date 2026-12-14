@@ -36,7 +36,6 @@ from dsh.contracts import (
     EndSeedData,
     HarnessError,
     LlmCallConfig,
-    SURFACE_EVENT_TYPES,
     TextBlock,
     ToolDefinition,
     create_user_message,
@@ -53,6 +52,7 @@ from dsh.core.system_prompt import SECTION_ORDERS, PromptSection, SystemPromptAs
 from dsh.context.windows_standard import WindowsStandardContext
 from dsh.context.windows_standard_prompt import WindowsStandardPromptAssembler
 from dsh.credentials import CredentialStore
+from dsh.tools.fsio import atomic_write_text
 from dsh.goal import GoalStore, UpdateGoalTool
 from dsh.guard import RepeatToolReminder
 from dsh.interaction import AskUserQuestionManager, AskUserQuestionTool
@@ -299,7 +299,7 @@ def save_settings(home: Path, settings: Settings) -> None:
     """
     home.mkdir(parents=True, exist_ok=True)
     path = home / SETTINGS_FILENAME
-    path.write_text(json.dumps(settings.to_json(), indent=2) + "\n", encoding="utf-8")
+    atomic_write_text(path, json.dumps(settings.to_json(), indent=2) + "\n", mode=0o600)
 
 
 def mask_secret(secret: str | None) -> str | None:
@@ -557,6 +557,9 @@ class AppState:
         *,
         home: Path,
         settings: Settings,
+        attachments: AttachmentStore,
+        credentials: CredentialStore,
+        multi_providers: MultiProviderManager,
         store: SessionStore,
         llm: LlmRuntime,
         registry: ToolRegistry,
@@ -585,8 +588,8 @@ class AppState:
         self.projections: SessionProjectionRegistry = build_default_projections(
             cache=ProjectionCache(home / "storages" / "session_projcache")
         )
-        self.credentials: CredentialStore = CredentialStore(home, cwd=settings.cwd)
-        self.multi_providers: MultiProviderManager = MultiProviderManager(llm, self.credentials)
+        self.credentials = credentials
+        self.multi_providers = multi_providers
         self.workspaces: WorkspaceStore = WorkspaceStore(home)
         self.workspace_files: WorkspaceFileService = WorkspaceFileService()
         self.terminals: TerminalManager = TerminalManager()
@@ -597,7 +600,7 @@ class AppState:
         self.ask_user: AskUserQuestionManager = AskUserQuestionManager()
         self.plan_manager: PlanManager = PlanManager(home)
         self.commands: SlashCommandRegistry = SlashCommandRegistry()
-        self.attachments: AttachmentStore = AttachmentStore(home)
+        self.attachments = attachments
         self.jobs: JobManager = JobManager()
         self.subagents: SubagentManager = SubagentManager()
         self.builtin_config: BuiltinPluginConfig = load_builtin_config(home)
@@ -1017,13 +1020,22 @@ class AppState:
             self.registry.resolve("skill") is not None
             and self._is_tool_allowed_by_preset(session, "skill")[0]
         )
-        return build_skill_pre_step_messages(
+        messages = build_skill_pre_step_messages(
             self.skills,
             session,
             claimed_messages,
             tool_visible=tool_visible,
             allowed=access.allows if access is not None else None,
         )
+
+        goal = self.goals.context(session.id)
+        if claimed_messages and goal:
+            messages.append(create_user_message(
+                [TextBlock(text=goal)],
+                source={"kind": "runtime-context", "form": "snapshot",
+                        "sections": [{"name": "goal:current", "text": goal}]},
+            ))
+        return messages
 
     def _live_sessions_list(self) -> list[Session]:
         """Collect all currently live Session instances across store and AppState."""
@@ -1184,7 +1196,7 @@ class AppState:
         """
         if include_subagents:
             return [dump_any(summary) for summary in self.store.list(limit=limit, offset=offset)]
-        all_items = self.store.list(limit=max(limit + offset + 200, 500), offset=0)
+        all_items = self.store.list(limit=sys.maxsize, offset=0)
         visible = [summary for summary in all_items if getattr(summary, "origin", None) != "subagent"]
         return [dump_any(summary) for summary in visible[offset : offset + limit]]
 
@@ -1279,6 +1291,7 @@ class AppState:
         session = self.store.create(
             cwd=workdir,
             model=call_config.model,
+            selected_route=self._model_ref(call_config.provider, call_config.model, call_config.reasoningEffort),
             title=title,
             header_meta=header_meta or None,
         )
@@ -1338,6 +1351,7 @@ class AppState:
         session = self.store.create(
             cwd=workdir,
             model=call_config.model,
+            selected_route=self._model_ref(call_config.provider, call_config.model, call_config.reasoningEffort),
             title=source.header.title,
             header_meta={"isSeeded": source.header.isSeeded},
             initial_events=source.events,
@@ -1366,6 +1380,7 @@ class AppState:
             except RuntimeError:
                 pass
         self.store.delete(session_id)
+        self.goals.clear(session_id)
         self.search_index.remove_session(session_id)
         self.ctx.emit("sessions/changed", {"kind": "deleted", "sessionId": session_id})
 
@@ -1492,8 +1507,7 @@ class AppState:
     def _session_model(self, session: Session) -> dict[str, str]:
         """Report the provider route and optional reasoning effort the session is using.
 
-        Prefers a live agent's explicitly selected route (covering newly created
-        sessions and mid-session switches), then falls back to the newest logged
+        Prefers a live or locally saved selection, then falls back to the newest logged
         ``request/header`` / ``request/context`` events, then global settings.
 
         :param session: session in question.
@@ -1508,6 +1522,10 @@ class AppState:
             effort = getattr(active, "reasoningEffort", None)
             if isinstance(provider, str) and provider and isinstance(model, str) and model:
                 return self._model_ref(provider, model, effort if isinstance(effort, str) else None)
+        if isinstance(self.store, JsonlSessionStore):
+            selected = self.store.selected_route(session.id)
+            if selected:
+                return dict(selected)
         header_route: tuple[str, str, str | None] | None = None
         context_route: tuple[str, str] | None = None
         for event in reversed(session.events):
@@ -1616,13 +1634,7 @@ class AppState:
             reasoning_effort=effective_effort,
         )
         agent = self.agent_for(session_id)
-        setter = getattr(agent, "set_model", None)
-        if callable(setter):
-            setter(call_config)
-        store_setter = getattr(self.store, "set_model", None)
-        if callable(store_setter):
-            store_setter(session_id, call_config.model)
-        return self._model_ref(call_config.provider, call_config.model, call_config.reasoningEffort)
+        return self._commit_session_model(session_id, agent, call_config)
 
     async def switch_session_model(
         self,
@@ -1674,13 +1686,17 @@ class AppState:
                 await self.engine.compact_for_model_switch(
                     agent, call_config, None, owner="current-turn"
                 )
-        setter = getattr(agent, "set_model", None)
-        if callable(setter):
-            setter(call_config)
-        store_setter = getattr(self.store, "set_model", None)
-        if callable(store_setter):
-            store_setter(session_id, call_config.model)
-        return self._model_ref(call_config.provider, call_config.model, call_config.reasoningEffort)
+        return self._commit_session_model(session_id, agent, call_config)
+
+    def _commit_session_model(self, session_id: str, agent: Any, config: LlmCallConfig) -> dict[str, str]:
+        route = self._model_ref(config.provider, config.model, config.reasoningEffort)
+        if isinstance(self.store, JsonlSessionStore):
+            self.store.set_model(session_id, config.model, route=route)
+        elif callable(getattr(self.store, "set_model", None)):
+            self.store.set_model(session_id, config.model)
+        if callable(getattr(agent, "set_model", None)):
+            agent.set_model(config)
+        return route
 
     def _validate_reasoning_effort(
         self,
@@ -1904,6 +1920,7 @@ class AppState:
                     parent=parent_agent.session if parent_agent is not None else None,
                     tool_names={schema.name for schema in agent._effective_schemas()},
                     first_attempt=first_attempt,
+                    goal=self.goals.context(session.id),
                 )
 
             agent.request_context_provider = prepare_context
@@ -1968,35 +1985,18 @@ class AppState:
             short_prompt = first_line if len(first_line) <= 60 else f"{first_line[:59]}…"
             title = f"[{record.role}] {short_prompt}"
 
+            if seed_events and parent is not None:
+                seed = Session(parent.header, seed_events)
+                seed.append("session/end-seed", EndSeedData(inherited=True), time=seed_events[-1].time)
+                seed_events = seed.events
             child = self.store.create(
                 cwd=workdir,
                 model=call_config.model,
+                selected_route=self._model_ref(call_config.provider, call_config.model, call_config.reasoningEffort),
                 title=title,
                 header_meta=header_meta,
+                initial_events=seed_events,
             )
-            # Copy completed-turn seed preserving original timestamps + session/end-seed before agent creation.
-            if seed_events:
-                for ev in seed_events:
-                    ev_type = str(getattr(ev, "type"))
-                    ignorable = bool(getattr(ev, "ignorable", False))
-                    orig_time = getattr(ev, "time", None)
-                    if ev_type in SURFACE_EVENT_TYPES:
-                        child.append(
-                            ev_type,
-                            ev.data,
-                            surface_op=getattr(ev, "surfaceOp", "append"),
-                            source_event_seqs=getattr(ev, "sourceEventSeqs", None),
-                            ignorable=ignorable,
-                            time=orig_time,
-                        )
-                    else:
-                        child.append(ev_type, ev.data, ignorable=ignorable, time=orig_time)
-                child.append(
-                    "session/end-seed",
-                    EndSeedData(inherited=True),
-                    time=getattr(seed_events[-1], "time", None),
-                )
-
             self._sessions[child.id] = child
             self.projections.attach(child)
 
@@ -2055,22 +2055,24 @@ class AppState:
             )
             return child.id
 
-        async def _run_child_turn(record: SubagentRecord, prompt_text: str) -> str:
+        async def _run_child_turn(record: SubagentRecord, prompt_text: str | None) -> str:
             child_id = record.sessionId or record.id
             child_session = self.session(child_id)
             child_agent = self.agent_for(child_id)
             start_event_index = len(child_session.events)
 
-            msg = create_user_message(
-                [TextBlock(text=prompt_text)],
-                source={
-                    "kind": "agent-message",
-                    "form": "relay",
-                    "senderSessionId": record.parentSession,
-                    "role": record.role,
-                },
-            )
-            child_agent.enqueue(msg)
+            # Direct human input already lives in the durable Agent inbox.
+            if prompt_text is not None:
+                msg = create_user_message(
+                    [TextBlock(text=prompt_text)],
+                    source={
+                        "kind": "agent-message",
+                        "form": "relay",
+                        "senderSessionId": record.parentSession,
+                        "role": record.role,
+                    },
+                )
+                child_agent.enqueue(msg)
             await child_agent.run()
 
             # Collect durable metrics over child-owned events (excluding inherited seed).
@@ -2123,95 +2125,11 @@ class AppState:
 
             if last_end_kind == "aborted":
                 raise asyncio.CancelledError("subagent turn aborted")
-            if last_end_kind == "error":
+            if last_end_kind in ("error", "blocked"):
                 raise HarnessError(last_error_msg or "subagent turn failed", "SUBAGENT_ERROR")
 
             # 0.2.2-rc.5 subagent/src/assistant-output.ts: select ONLY the last non-empty assistant message.
             return final_assistant_text(turn_events) or "(subagent completed without text output)"
-
-        def _restore_child_record(parent_session_id: str, child_id: str) -> SubagentRecord | None:
-            """Cold-restore a persisted child subagent session for continuation after restart (#19)."""
-            try:
-                child = self.session(child_id)
-            except Exception:  # noqa: BLE001 - missing/unreadable session cannot be restored
-                return None
-            if getattr(child.header, "origin", None) != "subagent":
-                return None
-            child_parent = getattr(child.header, "parentSession", None)
-            if child_parent != parent_session_id and self.root_session_id(child.id) != self.root_session_id(parent_session_id):
-                return None
-
-            title = child.header.title or ""
-            role = "subagent"
-            if title.startswith("[") and "]" in title:
-                role = title[1 : title.index("]")].strip() or "subagent"
-
-            own_events = child_owned_events(child.events)
-            turn_count = 0
-            step_count = 0
-            in_tok = 0
-            out_tok = 0
-            cache_tok = 0
-            total_tok = 0
-            status = "completed"
-            ended_at: int | None = None
-            first_prompt = ""
-            for ev in own_events:
-                ev_type = _event_type(ev)
-                if ev_type == "user/message" and not first_prompt:
-                    data = getattr(ev, "data", None)
-                    content = getattr(data, "content", None)
-                    if content:
-                        first_prompt = extract_text_content(list(content)).strip()
-                elif ev_type == "turn/start":
-                    turn_count += 1
-                elif ev_type == "step/start":
-                    step_count += 1
-                elif ev_type == "assistant/message":
-                    usage = _event_data(ev, "usage", None)
-                    if usage is not None:
-                        u_dict = dump_any(usage) if not isinstance(usage, dict) else usage
-                        it = int(u_dict.get("inputTokens") or 0)
-                        ot = int(u_dict.get("outputTokens") or 0)
-                        ct = int(u_dict.get("cacheReadTokens") or 0)
-                        tt = int(u_dict.get("totalTokens") or (it + ot + ct))
-                        in_tok += it
-                        out_tok += ot
-                        cache_tok += ct
-                        total_tok += tt
-                elif ev_type == "turn/end":
-                    reason = _event_data(ev, "reason", None)
-                    r_dict = dump_any(reason) if reason is not None and not isinstance(reason, dict) else (reason or {})
-                    kind = str(r_dict.get("kind") or "completed") if isinstance(r_dict, dict) else "completed"
-                    status = "failed" if kind == "error" else "stopped" if kind == "aborted" else "completed"
-                    ev_time = getattr(ev, "time", None)
-                    if isinstance(ev_time, int):
-                        ended_at = ev_time
-
-            route = self._session_model(child)
-            mode = "fork" if getattr(child.header, "isSeeded", False) else "spawn"
-            return SubagentRecord(
-                id=child.id,
-                sessionId=child.id,
-                parentSession=child_parent or parent_session_id,
-                role=role,
-                mode=mode,  # type: ignore[arg-type]
-                prompt=first_prompt or title,
-                preset=child.header.agentPreset,
-                provider=route.get("provider"),
-                model=route.get("model"),
-                delegationDepth=child.header.delegationDepth or 1,
-                status=status,  # type: ignore[arg-type]
-                result=final_assistant_text(own_events),
-                turnCount=turn_count,
-                stepCount=step_count,
-                totalTokens=total_tok,
-                inputTokens=in_tok,
-                outputTokens=out_tok,
-                cacheReadTokens=cache_tok,
-                startedAt=child.header.createdAt,
-                endedAt=ended_at,
-            )
 
         def _notify_parent_settled(record: SubagentRecord) -> None:
             """Deliver a ``subagent-settled`` notice into the parent's ``next-step`` inbox (#21)."""
@@ -2248,8 +2166,100 @@ class AppState:
             session_preparer=_prepare_child_session,
             canceller=_cancel_child,
             depth_resolver=_depth_resolver,
-            restorer=_restore_child_record,
+            restorer=self._restore_child_record,
             on_settled=_notify_parent_settled,
+        )
+
+    def _restore_child_record(self, parent_session_id: str, child_id: str) -> SubagentRecord | None:
+        """Cold-restore a persisted child subagent session for continuation after restart (#19)."""
+        try:
+            child = self.session(child_id)
+        except Exception:  # noqa: BLE001 - missing/unreadable session cannot be restored
+            return None
+        if getattr(child.header, "origin", None) != "subagent":
+            return None
+        child_parent = getattr(child.header, "parentSession", None)
+        if child_parent != parent_session_id and self.root_session_id(child.id) != self.root_session_id(parent_session_id):
+            return None
+
+        title = child.header.title or ""
+        role = "subagent"
+        if title.startswith("[") and "]" in title:
+            role = title[1 : title.index("]")].strip() or "subagent"
+
+        own_events = child_owned_events(child.events)
+        turn_count = 0
+        step_count = 0
+        in_tok = 0
+        out_tok = 0
+        cache_tok = 0
+        total_tok = 0
+        status = "completed"
+        ended_at: int | None = None
+        first_prompt = ""
+        for ev in own_events:
+            ev_type = _event_type(ev)
+            if ev_type == "user/message" and not first_prompt:
+                data = getattr(ev, "data", None)
+                content = getattr(data, "content", None)
+                if content:
+                    first_prompt = extract_text_content(list(content)).strip()
+            elif ev_type == "turn/start":
+                # Only live drivers can still be running after a restart.
+                status = "stopped"
+                ended_at = None
+                turn_count += 1
+            elif ev_type == "step/start":
+                step_count += 1
+            elif ev_type == "assistant/message":
+                usage = _event_data(ev, "usage", None)
+                if usage is not None:
+                    u_dict = dump_any(usage) if not isinstance(usage, dict) else usage
+                    it = int(u_dict.get("inputTokens") or 0)
+                    ot = int(u_dict.get("outputTokens") or 0)
+                    ct = int(u_dict.get("cacheReadTokens") or 0)
+                    tt = int(u_dict.get("totalTokens") or (it + ot + ct))
+                    in_tok += it
+                    out_tok += ot
+                    cache_tok += ct
+                    total_tok += tt
+            elif ev_type == "turn/end":
+                reason = _event_data(ev, "reason", None)
+                r_dict = dump_any(reason) if reason is not None and not isinstance(reason, dict) else (reason or {})
+                kind = str(r_dict.get("kind") or "completed") if isinstance(r_dict, dict) else "completed"
+                if kind in ("aborted", "interrupted"):
+                    status = "stopped"
+                elif kind in ("error", "blocked"):
+                    status = "failed"
+                else:
+                    status = "completed"
+                ev_time = getattr(ev, "time", None)
+                if isinstance(ev_time, int):
+                    ended_at = ev_time
+
+        route = self._session_model(child)
+        mode = "fork" if getattr(child.header, "isSeeded", False) else "spawn"
+        return SubagentRecord(
+            id=child.id,
+            sessionId=child.id,
+            parentSession=child_parent or parent_session_id,
+            role=role,
+            mode=mode,  # type: ignore[arg-type]
+            prompt=first_prompt or title,
+            preset=child.header.agentPreset,
+            provider=route.get("provider"),
+            model=route.get("model"),
+            delegationDepth=child.header.delegationDepth or 1,
+            status=status,  # type: ignore[arg-type]
+            result=final_assistant_text(own_events),
+            turnCount=turn_count,
+            stepCount=step_count,
+            totalTokens=total_tok,
+            inputTokens=in_tok,
+            outputTokens=out_tok,
+            cacheReadTokens=cache_tok,
+            startedAt=child.header.createdAt,
+            endedAt=ended_at,
         )
 
     def list_subagents(self, parent_session_id: str) -> list[dict[str, Any]]:
@@ -2260,82 +2270,16 @@ class AppState:
             by_id[str(d.get("sessionId") or d.get("id"))] = d
 
         # Hydrate persisted `origin == "subagent"` child sessions from disk across restarts.
-        for summary in self.store.list(limit=500, offset=0):
+        for summary in self.store.list(limit=sys.maxsize, offset=0):
             if getattr(summary, "origin", None) != "subagent":
                 continue
             if getattr(summary, "parentSession", None) != parent_session_id:
                 continue
             if summary.id in by_id:
                 continue
-            try:
-                child = self.session(summary.id)
-            except Exception:  # noqa: BLE001 - skip unreadable child logs
-                continue
-            title = child.header.title or ""
-            role = "subagent"
-            if title.startswith("[") and "]" in title:
-                role = title[1 : title.index("]")].strip() or "subagent"
-            own_events = child_owned_events(child.events)
-            step_count = 0
-            turn_count = 0
-            in_tok = 0
-            out_tok = 0
-            cache_tok = 0
-            total_tok = 0
-            status = "completed"
-            ended_at: int | None = None
-            for ev in own_events:
-                ev_type = _event_type(ev)
-                if ev_type == "turn/start":
-                    turn_count += 1
-                    status = "running"
-                elif ev_type == "step/start":
-                    step_count += 1
-                elif ev_type == "assistant/message":
-                    usage = _event_data(ev, "usage", None)
-                    if usage is not None:
-                        u_dict = dump_any(usage) if not isinstance(usage, dict) else usage
-                        it = int(u_dict.get("inputTokens") or 0)
-                        ot = int(u_dict.get("outputTokens") or 0)
-                        ct = int(u_dict.get("cacheReadTokens") or 0)
-                        tt = int(u_dict.get("totalTokens") or (it + ot + ct))
-                        in_tok += it
-                        out_tok += ot
-                        cache_tok += ct
-                        total_tok += tt
-                elif ev_type == "turn/end":
-                    reason = _event_data(ev, "reason", None)
-                    r_dict = dump_any(reason) if reason is not None and not isinstance(reason, dict) else (reason or {})
-                    kind = str(r_dict.get("kind") or "completed") if isinstance(r_dict, dict) else "completed"
-                    status = "failed" if kind == "error" else "stopped" if kind == "aborted" else "completed"
-                    ev_time = getattr(ev, "time", None)
-                    if isinstance(ev_time, int):
-                        ended_at = ev_time
-
-            route = self._session_model(child)
-            by_id[child.id] = {
-                "id": child.id,
-                "sessionId": child.id,
-                "parentSession": parent_session_id,
-                "origin": "subagent",
-                "title": title,
-                "role": role,
-                "mode": "fork" if getattr(child.header, "isSeeded", False) else "spawn",
-                "preset": child.header.agentPreset,
-                "provider": route.get("provider"),
-                "model": route.get("model") or summary.model,
-                "delegationDepth": child.header.delegationDepth or 1,
-                "status": status,
-                "result": final_assistant_text(own_events),
-                "turnCount": turn_count,
-                "stepCount": step_count,
-                "totalTokens": total_tok,
-                "inputTokens": in_tok,
-                "outputTokens": out_tok,
-                "cacheReadTokens": cache_tok,
-                "startedAt": child.header.createdAt,
-                "endedAt": ended_at,
-            }
+            restored = self._restore_child_record(parent_session_id, summary.id)
+            if restored is not None:
+                by_id[summary.id] = {**restored.to_dict(), "title": summary.title}
 
         items = list(by_id.values())
         items.sort(key=lambda item: int(item.get("startedAt") or 0))
@@ -2368,6 +2312,10 @@ class AppState:
             agent.enqueue_step(message)
         else:
             agent.enqueue(message)
+        header = self.session(session_id).header
+        if header.origin == "subagent" and header.parentSession:
+            self.subagents.wake_for_user(header.parentSession, session_id)
+            return self.next_turn(session_id)
         self._pending[session_id] = True
         self.start_turn(session_id, agent)
         return self.next_turn(session_id)
@@ -2494,6 +2442,10 @@ class AppState:
         :param timeout: seconds to wait, or ``None`` to wait indefinitely.
         :raises TimeoutError: when the turn is still running at the deadline.
         """
+        session = self._sessions.get(session_id)
+        if session and session.header.origin == "subagent" and session.header.parentSession:
+            await self.subagents.wait_agent(session.header.parentSession, session_id, timeout_seconds=timeout)
+            return
         task = self._tasks.get(session_id)
         if task is not None and not task.done():
             await asyncio.wait_for(asyncio.shield(task), timeout)
@@ -2514,11 +2466,19 @@ class AppState:
             plugins.dispose_all()
         self.multi_providers.dispose()
         self.ctx.dispose()
+        self.search_index.close()
+        if isinstance(self.store, JsonlSessionStore):
+            self.store.close()
 
     async def close_async(self) -> None:
         """Asynchronously close persistent terminals, jobs, subagents, schedules, then finish teardown."""
         try:
             await self.schedules.stop_all()
+            turns = [task for task in self._tasks.values() if not task.done()]
+            for task in turns:
+                task.cancel()
+            if turns:
+                await asyncio.gather(*turns, return_exceptions=True)
             await self.jobs.close_all()
             await self.subagents.close_all()
             await self.terminals.close_all()
@@ -2531,28 +2491,16 @@ class AppState:
     def _profiles_path(self) -> Path:
         return self.home / "providers.json"
 
-    def _load_provider_profiles(self) -> None:
-        path = self._profiles_path()
-        if not path.is_file():
-            return
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as error:
-            logger.warning("ignoring unreadable %s: %s", path, error)
-            return
-        if isinstance(raw, list):
-            try:
-                self.multi_providers.reload(raw)
-            except Exception as error:  # noqa: BLE001 - bad user profile must not crash startup
-                logger.warning("failed loading provider profiles: %s", error)
-
     def list_provider_profiles(self) -> list[dict[str, Any]]:
         """Return safe summaries of all user-defined multi-provider profiles."""
         return self.multi_providers.list_profiles()
 
     def update_provider_profiles(self, profiles: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Validate, persist, and hot-reload user-defined provider profiles."""
-        self.multi_providers.reload(profiles)
+        if self.settings.provider in self.multi_providers.registered_ids and not any(
+            item.get("id") == self.settings.provider for item in profiles
+        ):
+            raise HarnessError("请先切换默认提供商，再删除当前提供商。", "INVALID_PROVIDER_PROFILE")
         # Strip inline raw apiKey before writing providers.json (prefer apiKeyRef).
         sanitized: list[dict[str, Any]] = []
         for item in profiles:
@@ -2560,10 +2508,11 @@ class AppState:
             entry.pop("apiKey", None)
             entry.pop("api_key", None)
             sanitized.append(entry)
-        self._profiles_path().write_text(
-            json.dumps(sanitized, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
+
+        def persist() -> None:
+            atomic_write_text(self._profiles_path(), json.dumps(sanitized, indent=2, ensure_ascii=False) + "\n")
+
+        self.multi_providers.reload(profiles, persist=persist)
         summary = self.multi_providers.list_profiles()
         self.ctx.emit("settings/updated", self.settings_view())
         return summary
@@ -2590,10 +2539,8 @@ class AppState:
         """Store one credential and refresh managed adapters."""
         self.credentials.set(ref, value)
         self.multi_providers.refresh_credentials()
-        if ref == "DEEPSEEK_API_KEY" and not self.settings.apiKey:
-            ds = self.adapters.get("deepseek")
-            if ds is not None and callable(getattr(ds, "set_api_key", None)):
-                ds.set_api_key(value)
+        if ref == "DEEPSEEK_API_KEY":
+            self.apply_settings()
         info = self.credentials.describe(ref)
         return {
             "ref": ref,
@@ -2607,7 +2554,13 @@ class AppState:
         """Delete one credential from the managed store and refresh adapters."""
         removed = self.credentials.delete(ref)
         self.multi_providers.refresh_credentials()
+        if ref == "DEEPSEEK_API_KEY":
+            self.apply_settings()
         return removed
+
+    def deepseek_key(self) -> str | None:
+        """Keep referenced secrets out of the serialized settings."""
+        return self.settings.apiKey or self.credentials.get("DEEPSEEK_API_KEY")
 
     # -- compaction, usage, and titles ------------------------------------
 
@@ -2825,7 +2778,7 @@ class AppState:
             "provider": self.settings.provider,
             "model": self.settings.model,
             "reasoningEffort": self.settings.reasoningEffort,
-            "apiKey": mask_secret(self.settings.apiKey),
+            "apiKey": mask_secret(self.deepseek_key()),
             "temperature": self.settings.temperature,
             "maxTokens": self.settings.maxTokens,
             "cwd": self.settings.cwd,
@@ -2860,22 +2813,27 @@ class AppState:
         :returns: the updated masked settings view.
         :raises HarnessError: with code ``INVALID_REQUEST`` for an unknown title provider.
         """
+        candidate = dataclasses.replace(self.settings)
         for name in ("provider", "model", "cwd"):
             value = patch.get(name)
             if isinstance(value, str) and value:
-                setattr(self.settings, name, value)
+                setattr(candidate, name, value)
+        if "provider" in patch or "model" in patch:
+            route = self.resolve_call_config(provider=candidate.provider, model=candidate.model)
+            candidate.model = route.model
+            candidate.reasoningEffort = route.reasoningEffort
         if "reasoningEffort" in patch:
             raw_effort = patch.get("reasoningEffort")
             if raw_effort is None or (isinstance(raw_effort, str) and raw_effort.strip() == ""):
-                self.settings.reasoningEffort = None
+                candidate.reasoningEffort = None
             elif isinstance(raw_effort, str):
                 validated = self._validate_reasoning_effort(
-                    self.settings.provider,
-                    self.settings.model,
+                    candidate.provider,
+                    candidate.model,
                     raw_effort.strip(),
                     strict=True,
                 )
-                self.settings.reasoningEffort = validated
+                candidate.reasoningEffort = validated
             else:
                 raise HarnessError(
                     f"reasoningEffort must be a string, got {raw_effort!r}",
@@ -2883,13 +2841,13 @@ class AppState:
                 )
         if "temperature" in patch:
             temperature = patch.get("temperature")
-            self.settings.temperature = (
+            candidate.temperature = (
                 float(temperature) if isinstance(temperature, (int, float))
                 and not isinstance(temperature, bool) else None
             )
         if "maxTokens" in patch:
             max_tokens = patch.get("maxTokens")
-            self.settings.maxTokens = (
+            candidate.maxTokens = (
                 int(max_tokens) if isinstance(max_tokens, int)
                 and not isinstance(max_tokens, bool) else None
             )
@@ -2900,7 +2858,7 @@ class AppState:
                     f"titleProvider must be one of {', '.join(TITLE_PROVIDERS)}",
                     "INVALID_REQUEST",
                 )
-            self.settings.titleProvider = title_provider
+            candidate.titleProvider = title_provider
         limit = patch.get("contextLimitTokens", _UNSET)
         if limit is not _UNSET and limit is not None:
             if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
@@ -2908,14 +2866,15 @@ class AppState:
                     "contextLimitTokens must be a positive integer",
                     "INVALID_REQUEST",
                 )
-            self.settings.contextLimitTokens = limit
+            candidate.contextLimitTokens = limit
         api_key = patch.get("apiKey", _UNSET)
         if api_key is not _UNSET:
             if not isinstance(api_key, str) or api_key == "":
-                self.settings.apiKey = None
+                candidate.apiKey = None
             elif not is_masked_secret(api_key):
-                self.settings.apiKey = api_key
-        save_settings(self.home, self.settings)
+                candidate.apiKey = api_key
+        save_settings(self.home, candidate)
+        self.settings = candidate
         self.apply_settings()
         view = self.settings_view()
         self.ctx.emit("settings/updated", view)
@@ -2926,7 +2885,7 @@ class AppState:
 
         Working-directory changes reach the tool pipeline's default cwd, context
         ceiling changes reach the compaction engine, and API key updates (including
-        clearing to ``None``) reach every adapter immediately without a restart.
+        clearing a manual override) reach the DeepSeek adapter immediately.
         """
         cwd = self.settings.cwd
         if cwd:
@@ -2940,13 +2899,7 @@ class AppState:
             # The engine reads this on every pressure decision, so a new ceiling
             # applies to the next step without rebuilding the capability.
             engine.context_limit_tokens = self.settings.contextLimitTokens
-        api_key = self.settings.apiKey
-        for adapter in self.adapters.values():
-            setter = getattr(adapter, "set_api_key", None)
-            if callable(setter):
-                setter(api_key)
-            elif hasattr(adapter, "api_key"):
-                setattr(adapter, "api_key", api_key)
+        self.adapters["deepseek"].set_api_key(self.deepseek_key())
 
     def _parse_model_route(
         self,
@@ -3039,7 +2992,7 @@ class AppState:
             fetch_timeout_ms = cfg.webSearch.fetchTimeoutMs
             if fetch_mode == "deepseek-fetch-api":
                 provider = make_deepseek_fetch_provider(
-                    lambda: self.settings.apiKey,
+                    self.deepseek_key,
                     get_timeout_s=lambda: self.builtin_config.webSearch.fetchTimeoutMs / 1000.0,
                 )
                 fetch_tool.configure(provider=provider, timeout_ms=fetch_timeout_ms, enabled=True)
@@ -3162,6 +3115,21 @@ def _last_position(session: Session, event_type: str, field_name: str) -> int:
     return position
 
 
+def _load_provider_profiles(path: Path, manager: MultiProviderManager) -> None:
+    if not path.is_file():
+        return
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        logger.warning("ignoring unreadable %s: %s", path, error)
+        return
+    if isinstance(raw, list):
+        try:
+            manager.reload(raw)
+        except Exception as error:  # noqa: BLE001 - bad user profile must not crash startup
+            logger.warning("failed loading provider profiles: %s", error)
+
+
 def build_state(home: Path | None = None) -> AppState:
     """Assemble the full capability graph the transport serves.
 
@@ -3172,9 +3140,8 @@ def build_state(home: Path | None = None) -> AppState:
     root.mkdir(parents=True, exist_ok=True)
     settings = load_settings(root)
 
-    api_key = settings.apiKey or os.environ.get("DEEPSEEK_API_KEY")
-    if api_key:
-        settings.apiKey = api_key
+    credentials = CredentialStore(root, cwd=settings.cwd)
+    api_key = settings.apiKey or credentials.get("DEEPSEEK_API_KEY")
     base_url = os.environ.get("DEEPSEEK_BASE_URL")
 
     store = JsonlSessionStore(root / SESSIONS_DIRNAME)
@@ -3186,17 +3153,32 @@ def build_state(home: Path | None = None) -> AppState:
     mock = _construct(MockAdapter)
     llm.register(mock)
 
+    attachments = AttachmentStore(root)
+
+    def _resolve_attachment_image(ref: Any) -> str | None:
+        attachment_id = getattr(ref, "attachmentId", None)
+        if not isinstance(attachment_id, str) or not attachment_id:
+            return None
+        try:
+            return attachments.to_data_url(attachment_id)
+        except Exception:  # noqa: BLE001 - missing/corrupted attachment falls back to handle text
+            return None
+
+    if callable(getattr(deepseek, "set_image_resolver", None)):
+        deepseek.set_image_resolver(_resolve_attachment_image)
+    multi_providers = MultiProviderManager(llm, credentials, image_resolver=_resolve_attachment_image)
+    _load_provider_profiles(root / "providers.json", multi_providers)
     providers = _provider_ids(llm)
-    if not api_key and "mock" in providers:
+    if settings.provider not in providers:
+        settings.provider = "deepseek"
+    if settings.provider == "deepseek" and not api_key and "mock" in providers:
         settings.provider = "mock"
-    elif providers and settings.provider not in providers:
-        settings.provider = providers[0]
     rows = [row for row in _model_rows(llm) if row.get("provider") == settings.provider]
     if rows and not any(row.get("id") == settings.model for row in rows):
         settings.model = str(rows[0].get("id") or settings.model)
 
     registry = ToolRegistry()
-    search_provider = make_deepseek_search_provider(lambda: settings.apiKey)
+    search_provider = make_deepseek_search_provider(lambda: deepseek.api_key)
     for tool in discover_tools(warnings):
         if tool.name == "web_search":
             registry.register(WebSearchTool(provider=search_provider))
@@ -3237,6 +3219,9 @@ def build_state(home: Path | None = None) -> AppState:
     state = AppState(
         home=root,
         settings=settings,
+        attachments=attachments,
+        credentials=credentials,
+        multi_providers=multi_providers,
         store=store,
         llm=llm,
         registry=registry,
@@ -3279,23 +3264,11 @@ def build_state(home: Path | None = None) -> AppState:
     except Exception as error:  # noqa: BLE001 - bad MCP cache must not crash server startup
         warnings.append(f"mcp: {error}")
 
-    state._load_provider_profiles()
     state.adapters = {
         getattr(adapter, "provider", getattr(adapter, "name", "adapter")): adapter
         for adapter in (deepseek, mock)
     }
 
-    def _resolve_attachment_image(ref: Any) -> str | None:
-        attachment_id = getattr(ref, "attachmentId", None)
-        if not isinstance(attachment_id, str) or not attachment_id:
-            return None
-        try:
-            return state.attachments.to_data_url(attachment_id)
-        except Exception:  # noqa: BLE001 - missing/corrupted attachment falls back to handle text
-            return None
-
-    if callable(getattr(deepseek, "set_image_resolver", None)):
-        deepseek.set_image_resolver(_resolve_attachment_image)
     state.meter, state.engine, state.pruner = _assemble_compaction(
         llm,
         warnings,

@@ -17,6 +17,7 @@ import { useSessionStore } from '@/stores/session'
 import { useInteractionStore } from '@/stores/interaction'
 import { usePreferencesStore } from '@/stores/preferences'
 import { useContextPluginStore } from '@/stores/contextPlugin'
+import { sessionGoal, type SessionGoal } from '@/api/http'
 import { executeSlashCommand } from '@/api/phase4'
 import type { SessionContextDetailPayload } from '@/api/contextInsights'
 import ModelPicker from './ModelPicker.vue'
@@ -61,6 +62,52 @@ const commandNotice = ref<string | null>(null)
 const plusMenuOpen = ref(false)
 const planToggling = ref(false)
 const MAX_HEIGHT = 220
+
+const goal = ref<SessionGoal | null>(null)
+const changingGoal = ref(false)
+let goalRequest = 0
+
+async function refreshGoal(): Promise<void> {
+  const sid = sessionId.value
+  const request = ++goalRequest
+  if (!sid) return
+  try {
+    const current = await sessionGoal(sid)
+    if (request === goalRequest) goal.value = current
+  } catch (error) {
+    if (request === goalRequest) commandNotice.value = String(error)
+  }
+}
+
+watch(sessionId, () => {
+  goal.value = null
+  void refreshGoal()
+}, { immediate: true })
+watch(running, (active) => {
+  if (!active) void refreshGoal()
+})
+
+async function changeGoal(action: 'pause' | 'resume' | 'clear'): Promise<void> {
+  const sid = sessionId.value
+  if (!sid || !goal.value || changingGoal.value) return
+  changingGoal.value = true
+  goalRequest++
+  commandNotice.value = null
+  try {
+    const updated = await sessionGoal(sid, { action, updatedAt: goal.value.updatedAt })
+    if (sessionId.value === sid) {
+      goalRequest++
+      goal.value = updated
+    }
+  } catch (error) {
+    if (sessionId.value === sid) {
+      commandNotice.value = error instanceof Error ? error.message : String(error)
+      await refreshGoal()
+    }
+  } finally {
+    changingGoal.value = false
+  }
+}
 
 const activePlan = computed(() => (sessionId.value ? interaction.planOf(sessionId.value) : null))
 const isPlanActive = computed(
@@ -168,8 +215,7 @@ async function dispatchUnifiedItem(item: UnifiedCommandItem): Promise<void> {
   }
   if (name === 'export') {
     if (sessionId.value) {
-      await store.exportCurrent()
-      commandNotice.value = '已开始下载当前会话日志'
+      if (await store.exportCurrent()) commandNotice.value = '已开始下载当前会话日志'
     } else {
       commandNotice.value = '当前为空白会话，暂无可导出的日志'
     }
@@ -266,9 +312,10 @@ watch(
   },
 )
 
+const submitting = ref(false)
 const canSend = computed(
   () =>
-    !sending.value &&
+    !submitting.value && !sending.value &&
     (draft.value.trim() !== '' || draftAttachments.value.length > 0),
 )
 
@@ -548,13 +595,13 @@ async function tryRunSlashCommand(raw: string): Promise<boolean> {
     return true
   }
   if (name === 'export') {
-    await store.exportCurrent()
-    commandNotice.value = '已开始下载会话 JSONL 导出文件'
+    if (await store.exportCurrent()) commandNotice.value = '已开始下载会话 JSONL 导出文件'
     return true
   }
   if (name === 'fork') {
-    await store.forkCurrentSession({ title: args || undefined })
-    commandNotice.value = '已从当前对话创建分支会话'
+    if (await store.forkCurrentSession({ title: args || undefined })) {
+      commandNotice.value = '已从当前对话创建分支会话'
+    }
     return true
   }
   if (name === 'context') {
@@ -575,6 +622,7 @@ async function tryRunSlashCommand(raw: string): Promise<boolean> {
   }
   try {
     const res = await executeSlashCommand(sid, name, args)
+    if (name === 'goal' && res.ok) await refreshGoal()
     commandNotice.value = res.message || `/${name} 已执行`
     await interaction.loadSessionInteractions(sid)
     return true
@@ -590,7 +638,15 @@ async function tryRunSlashCommand(raw: string): Promise<boolean> {
 
 async function submit(): Promise<void> {
   if (!canSend.value) return
-  const draftKey = attachmentKey.value
+  submitting.value = true
+  try {
+    await submitDraft()
+  } finally {
+    submitting.value = false
+  }
+}
+
+async function submitDraft(): Promise<void> {
   const currentAttachments = [...draftAttachments.value]
   if (currentAttachments.some((a) => a.uploading)) {
     commandNotice.value = '附件仍在上传中，请稍候再发送'
@@ -635,15 +691,14 @@ async function submit(): Promise<void> {
 
   draft.value = ''
   commandNotice.value = null
-  emit('clear-quote')
   await nextTick()
   resize()
 
   const accepted = await store.sendMessage(finalText, 'next-turn', attachmentIds)
   if (accepted) {
-    interaction.clearDraftAttachments(sid)
-    if (draftKey !== sid) interaction.clearDraftAttachments(draftKey)
-  } else {
+    for (const id of attachmentIds) interaction.removeDraftAttachment(sid, id)
+    emit('clear-quote')
+  } else if (!draft.value) {
     draft.value = rawText
   }
 }
@@ -786,6 +841,16 @@ function onKeydown(event: KeyboardEvent): void {
       <button type="button" class="composer__notice-close" @click="commandNotice = null">
         <Icon name="x" :size="12" />
       </button>
+    </div>
+
+    <div v-if="goal" class="composer__notice goal-bar">
+      <span class="ellipsis" :title="goal.objective">
+        {{ goal.status === 'paused' ? '目标已暂停' : goal.status === 'achieved' ? '目标已完成' : '当前目标' }} · {{ goal.objective }}
+      </span>
+      <button type="button" :disabled="changingGoal" @click="changeGoal(goal.status === 'active' ? 'pause' : 'resume')">
+        {{ goal.status === 'active' ? '暂停目标' : '恢复目标' }}
+      </button>
+      <button type="button" :disabled="changingGoal" @click="changeGoal('clear')">清除目标</button>
     </div>
 
     <div v-if="quotedText" class="composer__quote">
@@ -1292,4 +1357,15 @@ function onKeydown(event: KeyboardEvent): void {
 .composer__action--stop {
   background: var(--danger);
 }
+
+.goal-bar span { flex: 1; min-width: 0; }
+.goal-bar button {
+  flex: none;
+  padding: 2px 5px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.goal-bar button:hover { text-decoration: underline; }
 </style>

@@ -6,7 +6,7 @@
  *
  * Shared by BOTH the `+` launcher button and typing `/` in the composer:
  * - Empty query (`+` or bare `/`): renders the `添加` and `指令` sections in
- *   official usage order (`file`, `goal`, `plan`, `feedback` | `compact`,
+ *   official usage order (`file`, `goal`, `plan` | `compact`,
  *   `permission`, `model`, `export`, plus plugin/extra commands such as
  *   `context`, `fork`, `clear`).
  * - Non-empty query (`/co`, `/pl`, `/计划`…): filters by `name` and `label`
@@ -88,14 +88,6 @@ const allItems = computed<UnifiedCommandItem[]>(() => {
       section: '添加',
       iconKind: 'plan',
     },
-    {
-      name: 'feedback',
-      label: '反馈',
-      description: '发送关于当前会话的反馈',
-      section: '添加',
-      iconKind: 'feedback',
-      requiresArgs: true,
-    },
     // Section: 指令 (exact `SECTION_ROWS.commands` order from `presentation.ts`)
     {
       name: 'compact',
@@ -148,6 +140,13 @@ const allItems = computed<UnifiedCommandItem[]>(() => {
     if (!clean || known.has(clean)) continue
     if (clean === 'context' && !props.contextPluginEnabled) continue
     known.add(clean)
+    if (clean === 'feedback') {
+      base.push({
+        name: clean, label: '反馈', description: cmd.description || '提交会话反馈',
+        section: '添加', iconKind: 'feedback', requiresArgs: true,
+      })
+      continue
+    }
     base.push({
       name: clean,
       label: extraLabels[clean] ?? clean,

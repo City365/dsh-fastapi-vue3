@@ -145,6 +145,11 @@ class UpdateTeamTaskBody(BaseModel):
     result: str | None = None
 
 
+class GoalActionBody(BaseModel):
+    action: Literal["pause", "resume", "clear"]
+    updatedAt: int
+
+
 class SetGoalBody(BaseModel):
     objective: str
     criteria: list[dict[str, Any]] = Field(default_factory=list)
@@ -307,6 +312,25 @@ async def update_team_task(
 async def get_goal(session_id: str, request: Request) -> dict[str, Any]:
     goal = _goals(request).get(session_id)
     return {"goal": _dump(goal) if goal is not None else None}
+
+
+@router.patch("/sessions/{session_id}/goal")
+async def change_goal(session_id: str, body: GoalActionBody, request: Request) -> Any:
+    store = _goals(request)
+    current = store.get(session_id)
+    if not current or current.updatedAt != body.updatedAt:
+        return JSONResponse(
+            status_code=409,
+            content={"error": {"code": "GOAL_CHANGED", "message": "目标已更新，请核对后重试。"}},
+        )
+    if body.action == "clear":
+        store.clear(session_id)
+        return {"goal": None}
+    goal = store.set(
+        session_id, current.objective, criteria=current.criteria,
+        status="paused" if body.action == "pause" else "active",
+    )
+    return {"goal": goal.to_dict()}
 
 
 @router.put("/sessions/{session_id}/goal")

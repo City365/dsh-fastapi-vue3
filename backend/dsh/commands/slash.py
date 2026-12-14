@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from dsh.contracts import HarnessError
+from dsh.goal import GoalStore
 from dsh.plan.plan_mode import PlanManager
 from dsh.plugins.context_insights import build_session_context_detail
 from dsh.sandbox.permissions import PERMISSION_PRESETS, PermissionManager
@@ -66,45 +67,6 @@ def _resolve_plan_manager(state: Any) -> PlanManager:
         except AttributeError:
             pass
     return manager
-
-
-def _goal_path(state: Any, session_id: str) -> Path | None:
-    home = getattr(state, "home", None)
-    if home is None:
-        return None
-    return Path(home) / "sessions" / session_id / "goal.txt"
-
-
-def _read_goal(state: Any, session_id: str) -> str:
-    store = getattr(state, "_session_goals", None)
-    if isinstance(store, dict) and session_id in store:
-        return str(store[session_id])
-    path = _goal_path(state, session_id)
-    if path is not None and path.is_file():
-        try:
-            return path.read_text(encoding="utf-8").strip()
-        except OSError:
-            return ""
-    return ""
-
-
-def _write_goal(state: Any, session_id: str, goal: str) -> None:
-    if state is not None:
-        store = getattr(state, "_session_goals", None)
-        if not isinstance(store, dict):
-            store = {}
-            try:
-                setattr(state, "_session_goals", store)
-            except AttributeError:
-                pass
-        store[session_id] = goal
-    path = _goal_path(state, session_id)
-    if path is not None:
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(goal + "\n", encoding="utf-8")
-        except OSError:
-            pass
 
 
 async def _cmd_compact(state: Any, session_id: str, args: str) -> dict[str, Any]:
@@ -308,21 +270,22 @@ def _cmd_export(state: Any, session_id: str, args: str) -> dict[str, Any]:
 
 
 def _cmd_goal(state: Any, session_id: str, args: str) -> dict[str, Any]:
+    store = getattr(state, "goals", None) or GoalStore(Path(state.home))
     cleaned = args.strip()
+    existing = store.get(session_id)
     if not cleaned:
-        current = _read_goal(state, session_id)
-        message = f"Current session goal: {current}" if current else "No session goal is set."
+        current = existing.objective if existing else ""
         return {
             "ok": True,
             "command": "goal",
-            "message": message,
+            "message": f"当前目标：{current}" if current else "当前会话还没有目标。",
             "data": {"sessionId": session_id, "goal": current},
         }
-    _write_goal(state, session_id, cleaned)
+    store.set(session_id, cleaned, criteria=existing.criteria if existing else None)
     return {
         "ok": True,
         "command": "goal",
-        "message": "Updated session goal.",
+        "message": "已更新会话目标。",
         "data": {"sessionId": session_id, "goal": cleaned},
     }
 

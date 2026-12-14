@@ -89,6 +89,7 @@ const activeEffortLabel = computed(() => {
 const saving = computed(() => switching.value || settingsSaving.value)
 
 const currentModelLabel = computed(() => {
+  if (activeProvider.value === 'mock') return 'Mock 离线演示'
   return currentModelEntry.value?.name || activeModel.value || 'DeepSeek-V4.1-Flash'
 })
 

@@ -58,7 +58,7 @@ SUBAGENT_DELEGATION_CONTEXT = (
     "directly. You can still message other agents to coordinate, but answer the human user in your reply."
 )
 
-SubagentRunner = Callable[["SubagentRecord", str], Awaitable[str]]
+SubagentRunner = Callable[["SubagentRecord", str | None], Awaitable[str]]
 SubagentSessionPreparer = Callable[["SubagentRecord"], Awaitable[str] | str]
 SubagentCanceller = Callable[["SubagentRecord"], Awaitable[None] | None]
 SubagentDepthResolver = Callable[[str], int]
@@ -217,7 +217,7 @@ class SubagentManager:
                 pass
         return 0
 
-    def _launch_driver(self, managed: _ManagedSubagent, initial_prompt: str) -> None:
+    def _launch_driver(self, managed: _ManagedSubagent, initial_prompt: str | None) -> None:
         """Drive one turn and any queued follow-up messages until the inbox drains."""
         record = managed.record
         managed.done.clear()
@@ -225,7 +225,7 @@ class SubagentManager:
         async def _run() -> None:
             next_prompt: str | None = initial_prompt
             try:
-                while next_prompt is not None:
+                while True:
                     summary = await self._runner(record, next_prompt)
                     if record.status != "running":
                         break
@@ -237,7 +237,7 @@ class SubagentManager:
                         body = str(queued.get("content") or "")
                         next_prompt = f"Agent {sender} sent a message:\n{body}"
                         continue
-                    next_prompt = None
+                    break
                 if record.status == "running":
                     record.status = "completed"
                     record.endedAt = _now_ms()
@@ -406,6 +406,16 @@ class SubagentManager:
                 details={"agentId": agent_id, "timeoutSeconds": timeout_seconds},
             ) from exc
         return managed.record
+
+    def wake_for_user(self, parent_session: str, agent_id: str) -> None:
+        """Run an already queued human message under the same owner as delegated work."""
+        managed = self._resolve(parent_session, agent_id)
+        if managed.task is not None and not managed.task.done():
+            return  # Agent.run drains messages queued during a live turn.
+        managed.record.status = "running"
+        managed.record.error = None
+        managed.record.endedAt = None
+        self._launch_driver(managed, None)
 
     async def send_message(
         self,

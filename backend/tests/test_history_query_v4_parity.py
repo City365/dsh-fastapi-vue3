@@ -2,7 +2,7 @@
 
 1. Event-level SQLite FTS5 session-query & shadowed tool/result recovery after restart;
 2. Cross-session / cross-project scope, SESSION_QUERY_TOOL_UNAUTHORIZED, and open-step upper bound;
-3. Unmodified Python v4 session logs passing official DSH 0.2.2-rc.5 ``dsh-session-format-v3-to-v4`` validator;
+3. Unmodified Python v4 session logs passing official DSH ``dsh-session-format-v3-to-v4`` validator;
 4. ``.jsonl.zstd`` cold-read, safe multi-frame append without plaintext shadowing, and 2-level layout discovery.
 """
 
@@ -65,8 +65,9 @@ from dsh.server.state import build_state
 from dsh.session.persistence_jsonl import JsonlSessionStore, to_ts_header_line
 from dsh.session_query import SessionSearchIndex, SqliteSessionQueryEngine
 
-_OFFICIAL_V4_VALIDATOR = Path(
-    r"C:\Users\Mr.luo\AppData\Local\Temp\dsh-history-Q33yGy\node_modules\@deepseek-ai\dsh-session-format-v3-to-v4\lib\index.js"
+_OFFICIAL_V4_VALIDATOR = (
+    Path(__file__).resolve().parents[2] / "frontend" / "node_modules" / "@deepseek-ai"
+    / "dsh-session-format-v3-to-v4" / "lib" / "index.js"
 )
 
 
@@ -353,11 +354,11 @@ async def test_compacted_tool_result_recovery_scope_and_step_bound(tmp_path: Pat
 
 
 # ---------------------------------------------------------------------------
-# 3. Official DSH 0.2.2-rc.5 v4 validator acceptance (ZERO log modifications)
+# 3. Official DSH v4 validator acceptance (ZERO log modifications)
 # ---------------------------------------------------------------------------
 
 
-async def test_python_v4_log_passes_official_dsh_rc5_validator_unmodified(tmp_path: Path) -> None:
+async def test_python_v4_log_passes_official_dsh_validator_unmodified(tmp_path: Path) -> None:
     home = tmp_path / "v4-home"
     work = tmp_path / "workspace"
     work.mkdir()
@@ -431,9 +432,9 @@ async def test_python_v4_log_passes_official_dsh_rc5_validator_unmodified(tmp_pa
         assert "turn" in row["data"], f"{row['type']} omitted required 'turn' key"
         assert row["data"]["turn"] is None
 
-    # Run the official installed DSH 0.2.2-rc.5 v4 validator over the UNMODIFIED Python log!
+    # Run the official project-pinned DSH v4 validator over the UNMODIFIED Python log!
     if not _OFFICIAL_V4_VALIDATOR.is_file():
-        pytest.skip("installed DSH 0.2.2-rc.5 v4 validator not present on host")
+        pytest.skip("install frontend dependencies to run the official v4 validator")
 
     node_script = """
 import { readFileSync } from 'node:fs';

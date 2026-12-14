@@ -288,3 +288,20 @@ export async function exportSessionJsonl(sessionId: string): Promise<{ filename:
   const match = /filename\*?=(?:UTF-8''|")?([^";]+)/iu.exec(disposition)
   return { filename: match?.[1]?.trim() ?? `${sessionId}.jsonl`, text }
 }
+
+export interface SessionGoal {
+  objective: string
+  status: 'active' | 'paused' | 'achieved'
+  updatedAt: number
+}
+
+export async function sessionGoal(
+  id: string,
+  change?: { action: 'pause' | 'resume' | 'clear'; updatedAt: number },
+): Promise<SessionGoal | null> {
+  const response = await request<{ goal: SessionGoal | null }>(
+    `/sessions/${encodeURIComponent(id)}/goal`,
+    change ? { method: 'PATCH', body: change } : {},
+  )
+  return response.goal
+}

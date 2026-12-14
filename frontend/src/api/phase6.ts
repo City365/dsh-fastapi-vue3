@@ -251,6 +251,7 @@ function normalizeModelEntry(entry: unknown): ProviderModelEntry | null {
     const id = typeof obj.id === 'string' ? obj.id.trim() : ''
     if (!id) return null
     return {
+      ...obj,
       id,
       name: typeof obj.name === 'string' && obj.name.trim() !== '' ? obj.name.trim() : id,
       description: typeof obj.description === 'string' ? obj.description : undefined,
@@ -569,4 +570,20 @@ export interface BuiltinPluginsPayload {
 /** Fetch the built-in session and host plugins inventory for Settings -> 内置插件. */
 export async function listBuiltinPlugins(signal?: AbortSignal): Promise<BuiltinPluginsPayload> {
   return await request<BuiltinPluginsPayload>('/plugins/builtin', { signal })
+}
+
+export interface BuiltinConfig {
+  subagent: { maxDepth: number; maxParallel: number; defaultModel: string; allowModelChoice: boolean }
+  webSearch: { searchProvider: string; fetchProvider: string; searchMaxResults: number; fetchTimeoutMs: number }
+  agentLoop: { maxSteps: number | null | ''; maxParallelTools: number; autoCompact: boolean }
+  terminal: { timeoutMs: number; maxOutputBytes: number }
+}
+
+interface WebProvider { id: string; label: string; description: string }
+
+export function builtinConfig(patch?: { [K in keyof BuiltinConfig]?: Partial<BuiltinConfig[K]> }) {
+  return request<{
+    config: BuiltinConfig
+    webProviders: { search: WebProvider[]; fetch: WebProvider[] }
+  }>('/plugins/builtin/config', patch ? { method: 'PUT', body: patch } : {})
 }

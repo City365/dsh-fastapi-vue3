@@ -892,6 +892,15 @@ onBeforeUnmount(() => {
             </li>
           </ul>
         </div>
+        <button
+          v-if="sessionStore.hasMoreSessions"
+          type="button"
+          class="ws-more-btn"
+          :disabled="loading"
+          @click="sessionStore.loadMoreSessions()"
+        >
+          {{ loading ? '加载中…' : '加载更早的会话' }}
+        </button>
       </template>
     </div>
 
