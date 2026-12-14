@@ -199,10 +199,17 @@ class McpBridgedTool(ToolDefinition):
             raise HarnessError(err_text, "MCP_TOOL_ERROR")
 
         rendered_blocks = self._manager._project_mcp_content(content_items, structured, self._raw_name)
+        # Never expose base64 or internal render objects as part of the program's JSON value.
+        images = iter(b for b in rendered_blocks if isinstance(b, ImageBlock))
+        content = [
+            {"type": "image", "attachment": next(images).attachment.model_dump(exclude_none=True)}
+            if isinstance(item, dict) and item.get("type") == "image" else item
+            for item in content_items
+        ]
         return {
             "server": self._server_name,
             "tool": self._raw_name,
-            "content": content_items,
+            "content": content,
             **({"structuredContent": structured} if structured is not None else {}),
             "_renderedBlocks": rendered_blocks,
         }
@@ -393,10 +400,9 @@ class McpManager:
             elif item_type == "image":
                 b64 = item.get("data")
                 mime = str(item.get("mimeType") or "image/png")
-                if isinstance(b64, str) and b64:
-                    img_block = self._build_image_block(b64, mime, raw_name)
-                    if img_block is not None:
-                        blocks.append(img_block)
+                if not isinstance(b64, str) or not b64:
+                    raise HarnessError("Missing MCP image data", "INVALID_IMAGE")
+                blocks.append(self._build_image_block(b64, mime, raw_name))
             elif item_type == "resource":
                 res = item.get("resource") if isinstance(item.get("resource"), dict) else item
                 text = res.get("text") if isinstance(res, dict) else None
@@ -410,43 +416,25 @@ class McpManager:
                 blocks.append(TextBlock(text="(empty MCP tool result)"))
         return blocks
 
-    def _build_image_block(self, b64_data: str, mime: str, raw_name: str) -> ImageBlock | None:
+    def _build_image_block(self, b64_data: str, mime: str, raw_name: str) -> ImageBlock:
+        from dsh.tools.read_image import parse_image_dimensions, sniff_image_media_type
+
         try:
-            raw_bytes = base64.b64decode(b64_data, validate=False)
-        except Exception:  # noqa: BLE001
-            return None
+            raw = base64.b64decode(b64_data, validate=True)
+        except ValueError as exc:
+            raise HarnessError("Invalid MCP image data", "INVALID_IMAGE") from exc
+        detected = sniff_image_media_type(raw)
+        if not detected or detected != mime:
+            raise HarnessError("MCP image format mismatch", "INVALID_IMAGE")
+        width, height = parse_image_dimensions(raw, detected)
+        name = f"{raw_name}.{detected.split('/')[1]}"
         if self._attachment_store is not None:
-            try:
-                rec = self._attachment_store.save(
-                    raw_bytes,
-                    f"{raw_name}.png",
-                    mime,
-                )
-                return ImageBlock(
-                    attachment=ImageAttachmentRef(
-                        attachmentId=rec.attachmentId,
-                        mediaType=rec.mediaType,
-                        bytes=rec.bytes,
-                        width=rec.width or 1,
-                        height=rec.height or 1,
-                        name=rec.name,
-                    ),
-                    data=b64_data,
-                )
-            except Exception:  # noqa: BLE001
-                pass
-        digest = hashlib.sha256(raw_bytes).hexdigest()[:24]
-        return ImageBlock(
-            attachment=ImageAttachmentRef(
-                attachmentId=f"att_{digest}",
-                mediaType=mime,
-                bytes=len(raw_bytes),
-                width=1,
-                height=1,
-                name=f"{raw_name}.img",
-            ),
-            data=b64_data,
-        )
+            key = self._attachment_store.save(raw, name, detected).attachmentId
+        else:
+            key = f"att_{hashlib.sha256(raw).hexdigest()[:24]}"
+        ref = ImageAttachmentRef(attachmentId=key, mediaType=detected, bytes=len(raw),
+                                 width=width, height=height, name=name)
+        return ImageBlock(attachment=ref, **({"data": b64_data} if self._attachment_store is None else {}))
 
     async def call_tool(
         self,

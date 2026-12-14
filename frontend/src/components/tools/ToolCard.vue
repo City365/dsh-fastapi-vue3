@@ -8,6 +8,7 @@
  * cards. Zero boxed background or chunky status pills on collapsed rows.
  */
 import { computed, ref } from 'vue'
+import { attachmentUrl } from '@/api/phase4'
 import { useSessionStore } from '@/stores/session'
 import type { ToolCallData, ToolErrorInfo, ToolResultData } from '@/api/types'
 import DisclosureRow from '@/components/common/DisclosureRow.vue'
@@ -30,7 +31,7 @@ const open = ref(false)
 const session = useSessionStore()
 type Dispatch = {
   rootCallId: string; subCallId: string; name: string; isError?: boolean
-  content?: { text?: string }[]
+  content?: { text?: string; attachment?: { attachmentId: string } }[]
 }
 const program = computed(() => {
   if (props.call?.name !== 'run_code') return null
@@ -42,7 +43,8 @@ const program = computed(() => {
   }
   let code = props.call.arguments
   try { code = JSON.parse(code).code } catch { /* Keep malformed source visible. */ }
-  return { code, rows: [...rows.values()] }
+  const policy = props.result?.meta?.sandbox as { mode?: string; enforcement?: string } | undefined
+  return { code, rows: [...rows.values()], policy }
 })
 
 const failure = computed<ToolErrorInfo | null>(() => props.result?.error ?? null)
@@ -290,7 +292,14 @@ const todoCounts = computed(() => card.value.counts)
             </ul>
           </template>
 
-          <pre v-if="unparsed" class="generic__output generic__output--raw">{{ card.rawArgumentText }}</pre>
+          <template v-if="program && !failed && result?.message?.content?.length">
+            <template v-for="(block, i) in result.message.content" :key="i">
+              <img v-if="block.type === 'image'" class="ptc-image" loading="lazy" alt="程序输出图片"
+                   :src="attachmentUrl(block.attachment.attachmentId)" />
+              <pre v-else-if="block.type === 'text'" class="generic__output">{{ block.text }}</pre>
+            </template>
+          </template>
+          <pre v-else-if="unparsed" class="generic__output generic__output--raw">{{ card.rawArgumentText }}</pre>
           <pre v-else-if="card.output !== '' && !failed" class="generic__output">{{ card.output }}</pre>
           <pre v-else-if="card.rawMeta !== null" class="generic__output">{{ JSON.stringify(card.rawMeta, null, 2) }}</pre>
           <pre v-else-if="card.rawArguments !== null" class="generic__output">{{ JSON.stringify(card.rawArguments, null, 2) }}</pre>
@@ -298,10 +307,18 @@ const todoCounts = computed(() => card.value.counts)
         </div>
 
         <section v-if="program" class="generic">
+          <small v-if="result?.meta?.runtime">运行环境 {{ result.meta.runtime }}
+            <span v-if="program.policy"> · {{ program.policy.mode }}
+              {{ program.policy.enforcement === 'partial' ? '（部分限制）' : '' }}</span>
+          </small>
           <details><summary>TypeScript 程序</summary><pre class="generic__output">{{ program.code }}</pre></details>
           <details v-for="row in program.rows" :key="row.subCallId">
             <summary>{{ row.name }} · {{ row.isError === undefined ? (running ? '运行中' : '已中断') : row.isError ? '失败' : '完成' }}</summary>
-            <pre class="generic__output">{{ row.content?.map(b => b.text).join('\n') }}</pre>
+            <template v-for="(block, i) in row.content" :key="i">
+              <pre v-if="block.text" class="generic__output">{{ block.text }}</pre>
+              <img v-else-if="block.attachment" class="ptc-image" loading="lazy" alt="嵌套工具图片"
+                   :src="attachmentUrl(block.attachment.attachmentId)" />
+            </template>
           </details>
         </section>
         <div v-if="unparsed" class="tool__foot">
@@ -315,6 +332,7 @@ const todoCounts = computed(() => card.value.counts)
 </template>
 
 <style scoped>
+.ptc-image { max-width: 100%; max-height: 360px; object-fit: contain; }
 /* 1:1 port of ToolRow.module.css: flat borderless row; expanded body carries the card surface. */
 .tool {
   display: flex;

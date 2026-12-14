@@ -12,9 +12,11 @@ from pathlib import Path
 
 from pydantic_core import to_jsonable_python
 
-from dsh.contracts import HarnessError, ToolDefinition
+from dsh.contracts import HarnessError, TextBlock, ToolDefinition
 from dsh.sandbox.escalation import escalation_schema_fields, resolve_tool_sandbox_policy
-from dsh.tools.pipeline import aborted_result
+from dsh.tools import ptc_node
+from dsh.tools.ptc_images import program_value, stored_block
+from dsh.tools.pipeline import aborted_result, failure_result
 from dsh.tools.registry import ToolRegistry
 
 
@@ -66,7 +68,14 @@ async def worker(*args):
         proc = await spawn
         if proc.returncode is None:
             try:
-                proc.kill()
+                if args[-1] == str(ptc_node.BRIDGE):
+                    proc.stdin.close()
+                    try:
+                        await asyncio.wait_for(proc.wait(), 4)
+                    except TimeoutError:
+                        proc.kill()
+                else:
+                    proc.kill()
             except ProcessLookupError:
                 pass
         if proc.returncode is None:
@@ -110,6 +119,8 @@ class RunCode(ToolDefinition):
                                  **escalation_schema_fields("program")}}
 
     def __init__(self, host, session):
+        if ptc_node.mode() != "quickjs":
+            self.description = ptc_node.instructions()
         self.host = host
         self.session = session
         self.lock = asyncio.Lock()
@@ -126,12 +137,12 @@ class RunCode(ToolDefinition):
 
     @asynccontextmanager
     async def environment(self, argv, ctx, bound):
-        if ctx.arguments.get("sandbox_permissions"):
+        if ctx.arguments.get("sandbox_permissions") or (ptc_node.mode() != "quickjs" and not ptc_node.persistent()):
             async with worker(*argv) as temporary:
                 yield temporary
             return
         mode = ctx.session.last_event_of("sandbox/mode")
-        scope = (ctx.cwd, ctx.sandbox_policy.mode, mode.seq if mode else None,
+        scope = (argv, ptc_node.mode(), ctx.sandbox_policy.additional_writable_roots, ctx.cwd, ctx.sandbox_policy.mode, mode.seq if mode else None,
                  tuple((name, id(tool)) for name, tool in bound.items()))
         if self.proc and (self.scope != scope or self.proc.returncode is not None):
             await self.release()
@@ -155,10 +166,13 @@ class RunCode(ToolDefinition):
         self.sdk = "declare const tools: {\n" + ";\n".join(declarations) + "\n}"
 
     def render(self, args, value):
-        return [*super().render(args, value["output"] or "(no output)"), *value["images"]]
+        if not value["images"]:
+            return super().render(args, value["output"] or "(no output)")
+        return value["blocks"]
 
     def presentation_meta(self, args, value):
-        return {"outputTruncated": value["outputTruncated"]}
+        return {"outputTruncated": value["outputTruncated"], "runtime": ptc_node.mode(),
+                "sandbox": value.get("sandbox")}
 
     async def execute(self, args, exec_ctx):
         if not all(isinstance(args.get(k), str) and args[k].strip() for k in ("description", "code")):
@@ -229,6 +243,11 @@ class Program:
                 name=name, arguments=json.dumps(args, allow_nan=False), call_id=sub,
                 root_call_id=ctx.call_id, session_id=ctx.session_id, signal=ctx.signal, cwd=ctx.cwd,
             )
+            if not result.isError:
+                try:
+                    result.content = [stored_block(self.host.attachments, block) for block in result.content]
+                except (OSError, ValueError, HarnessError) as exc:
+                    result = failure_result(str(exc), code="IMAGE_UNAVAILABLE")
         finally:
             record = dict(ids, isError=result.isError, content=to_jsonable_python(result.content, exclude_none=True))
             if result.meta is not None:
@@ -244,19 +263,7 @@ class Program:
             ctx.defer_context(message)
         if result.concludesTurn:
             ctx.conclude_turn()
-        text = "\n".join(getattr(b, "text", "") for b in result.content)
-        value = to_jsonable_python(result.value)
-        if name == "read_image" and isinstance(value, dict):
-            block = next((b for b in result.content if b.type == "image"), None)
-            if block is None:
-                return {"error": dict(toolName=name, code="IMAGE_UNAVAILABLE", message=text)}
-            value.pop("data", None)
-            key = block.attachment.attachmentId
-            self.cache[key] = block
-            while sum(b.attachment.bytes for b in self.cache.values()) > 64 * 1024 * 1024:
-                self.cache.pop(next(iter(self.cache)))
-            return {"value": value, "image": key, "text": text}
-        return {"value": value, "text": text}
+        return program_value(self, name, result)
 
     def admit(self):
         while self.queue and not self.exclusive and len(self.running) < 10:
@@ -281,7 +288,20 @@ class Program:
             return await self.run_locked(args)
 
     async def run_locked(self, args):
-        await resolve_tool_sandbox_policy("run_code", args, self.ctx, subject="program")
+        policy = await resolve_tool_sandbox_policy("run_code", args, self.ctx, subject="program")
+        if ptc_node.mode() != "quickjs":
+            try:
+                return await ptc_node.execute_node(self, args, policy)
+            finally:
+                await self.drain()
+        return await self.quickjs(args)
+
+    async def drain(self):
+        for task in self.running.values():
+            task.cancel()
+        await asyncio.gather(*self.running.values(), return_exceptions=True)
+
+    async def quickjs(self, args):
         spec = importlib.util.find_spec("quickjs")
         if not spec or not spec.origin:
             raise HarnessError("Install quickjs-ng for PTC", "CODE_RUN_UNAVAILABLE")
@@ -292,11 +312,28 @@ class Program:
             async with self.entry.environment(argv, self.ctx, self.bound) as proc:
                 return await self.exchange(proc, {"program": source, "names": list(self.bound)})
         finally:
-            for task in self.running.values():
-                task.cancel()
-            await asyncio.gather(*self.running.values(), return_exceptions=True)
+            await self.drain()
+
+    def select_image(self, key):
+        if key not in self.cache:
+            raise ValueError("Image no longer available")
+        block = self.cache[key]
+        self.image_bytes += block.attachment.bytes
+        if self.image_bytes > 64 * 1024 * 1024 or len(self.images) >= 128:
+            raise ValueError("Image output limit exceeded")
+        self.images.append(block)
+        return block
+
+    def enqueue(self, call):
+        self.count += 1
+        if self.count > self.limit or len(self.queue) + len(self.running) >= 128:
+            raise ValueError("Program tool call limit exceeded")
+        if call["id"] != self.count or not isinstance(call["name"], str):
+            raise ValueError("Invalid program binding")
+        self.queue.append(call)
 
     async def exchange(self, proc, payload):
+        blocks = []
         while True:
             proc.stdin.write((json.dumps(payload, allow_nan=False) + "\n").encode())
             await proc.stdin.drain()
@@ -304,29 +341,22 @@ class Program:
             if not raw:
                 raise ValueError("Program worker stopped")
             packet = json.loads(raw)
-            self.output += packet.get("output", "")
+            for part in packet.get("parts", []):
+                self.output += part["text"]
+                blocks.append(TextBlock(text=part["text"]))
+                blocks.extend(self.select_image(key) for key in part["images"])
             self.clipped |= bool(packet.get("clipped"))
             if "failure" in packet:
                 raise ValueError(packet["failure"] or "Program failed")
-            for key in packet["images"]:
-                if key not in self.cache:
-                    raise ValueError("Image no longer available")
-                block = self.cache[key]
-                self.image_bytes += block.attachment.bytes
-                if self.image_bytes > 64 * 1024 * 1024 or len(self.images) >= 128:
-                    raise ValueError("Image output limit exceeded")
-                self.images.append(block)
             if packet["done"]:
                 if packet["clipped"]:
-                    self.output += "\n[Output truncated. Check effects before retrying.]"
-                return {"output": self.output, "images": self.images, "outputTruncated": packet["clipped"]}
+                    notice = "\n[Output truncated. Check effects before retrying.]"
+                    self.output += notice
+                    blocks.append(TextBlock(text=notice))
+                return {"output": self.output, "images": self.images, "blocks": blocks,
+                        "outputTruncated": packet["clipped"]}
             for call in packet["calls"]:
-                self.count += 1
-                if self.count > self.limit or len(self.queue) + len(self.running) >= 128:
-                    raise ValueError("Program tool call limit exceeded")
-                if call["id"] != self.count or not isinstance(call["name"], str):
-                    raise ValueError("Invalid program binding")
-                self.queue.append(call)
+                self.enqueue(call)
             self.admit()
             if not self.running:
                 raise ValueError("Unresolved promise without pending tools")

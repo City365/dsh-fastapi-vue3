@@ -321,6 +321,13 @@ class AttachmentStore:
             )
         return record
 
+    def readable_path(self, attachment_id: str) -> Path:
+        record = self.require_available(attachment_id)
+        path = self._blob_path(attachment_id, record.ext).resolve(strict=True)
+        if not path.is_relative_to(self.root.resolve()) or hashlib.sha256(path.read_bytes()).hexdigest() != record.sha256:
+            raise HarnessError("Invalid attachment content", "ATTACHMENT_NOT_FOUND")
+        return path
+
     def read_bytes(self, attachment_id: str) -> tuple[AttachmentRecord, bytes]:
         """Read metadata and raw bytes for ``attachment_id``."""
         record = self.require_available(attachment_id)

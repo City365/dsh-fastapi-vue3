@@ -12,12 +12,13 @@ BRIDGE = r"""
 (input => {
   const {program,names} = JSON.parse(input)
   const pending = new Map(), projections = new WeakMap()
-  let images = [], calls = [], output = [], done = false, failure, seq = 0, remaining = 65536, clipped = false
+  let parts = [], calls = [], done = false, failure, seq = 0, remaining = 65536, clipped = false
   const inspect = (...items) => {
     if (clipped) return
+    const images = []
     const collect = (_, v) => {
       const image = projections.get(v)?.image
-      if (image) images.push(image)
+      if (image) {images.push(image);return "[image]"}
       return v
     }
     const text = items.map(x => {
@@ -27,7 +28,7 @@ BRIDGE = r"""
       if (view && view.snapshot === raw) return view.text
       return raw ?? String(x)
     }).join(' ') + '\n'
-    output.push(text.slice(0, remaining))
+    parts.push({text:text.slice(0, remaining),images})
     remaining -= text.length
     if (remaining < 0) clipped = true
   }
@@ -53,18 +54,30 @@ BRIDGE = r"""
     if (line) {
       const msg = JSON.parse(line)
       if (msg.program !== undefined) return begin(msg.program)
-      const {id,value,error,text,image} = msg
+      const {id,value,error,text} = msg
       const p = pending.get(id)
       pending.delete(id)
       if (error) p.reject(Object.assign(new Error(error.message),error))
       else {
-        if (value && typeof value === 'object' && text) projections.set(value,{text,snapshot:JSON.stringify(value),image})
-        p.resolve(value)
+        const refs = new Map((msg.images || []).map(x=>[x.attachment.attachmentId, x]))
+        const hydrate = v => {
+          if (!v || typeof v !== "object") return v
+          if (Array.isArray(v)) return v.map(hydrate)
+          const ref = v.type === "image" && refs.get(v.attachment?.attachmentId)
+          if (ref) {
+            const obj = Object.freeze({...ref.attachment, path:ref.path})
+            projections.set(obj,{image:obj.attachmentId})
+            return obj
+          }
+          return Object.fromEntries(Object.entries(v).map(([k,x])=>[k,hydrate(x)]))
+        }
+        if (value && typeof value === "object" && text) projections.set(value,{text,snapshot:JSON.stringify(value)})
+        p.resolve(refs.size ? hydrate(value) : value)
       }
       return
     }
-    const packet = JSON.stringify({calls, images, output:output.join(''), clipped, done:done && !pending.size, failure})
-    calls = []; output = []; images = []
+    const packet = JSON.stringify({calls, parts, clipped, done:done && !pending.size, failure})
+    calls = []; parts = []
     return packet
   }
 })

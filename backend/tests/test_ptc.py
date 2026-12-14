@@ -240,3 +240,174 @@ async def test_restart_does_not_restore_variables_or_start_effects(tmp_path):
         assert not session.derive_messages()
     finally:
         await host.close_async()
+
+
+@pytest.mark.parametrize("mode,persist,expected", [
+    ("per-call", False, "undefined"),
+    ("vm-script", False, "undefined"),
+    ("vm-script", True, "number"),
+    ("persistent-in-memory", False, "number"),
+])
+async def test_node_modes_use_pinned_runtime(runtime, monkeypatch, mode, persist, expected):
+    monkeypatch.setenv("DSH_PTC_EXECUTION_MODE", mode)
+    monkeypatch.setenv("DSH_PTC_SCRIPT_PERSISTENCE", "1" if persist else "0")
+    host, session, _ = runtime
+    host.permissions.set_preset(session.id, "read-only")
+    result = await program(runtime, """
+      const path = await import('node:path')
+      const size: number = 45
+      inspect(path.basename('demo/node-ok'),Object.keys((await import('node:process')).env).length)
+    """)
+    assert not result.isError, result.content
+    assert result.meta["sandbox"]["mode"] == "read-only"
+    assert result.value["output"].strip() == "node-ok 0"
+    next_result = await program(runtime, "inspect(typeof size)")
+    assert next_result.value["output"].strip() == expected
+
+
+async def test_vm_script_write_boundary_and_cwd(runtime, tmp_path, monkeypatch):
+    monkeypatch.setenv("DSH_PTC_EXECUTION_MODE", "vm-script")
+    host, session, _ = runtime
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    scoped = host.create_session(provider="mock", cwd=str(workspace), agent_preset="ptc")
+    target = (host, scoped, host.agent_for(scoped.id))
+    host.permissions.set_preset(scoped.id, "workspace-write")
+    result = await program(target, """
+      const fs=await import("node:fs/promises")
+      await fs.writeFile("inside.txt","allowed")
+      try { await fs.writeFile("../outside.txt","denied") } catch(e) { inspect(e.code) }
+    """)
+    assert not result.isError, result.content
+    assert (workspace/"inside.txt").read_text() == "allowed"
+    assert not (tmp_path/"outside.txt").exists()
+    host.permissions.set_preset(scoped.id, "read-only")
+    result = await program(target, """
+      const fs=await import("node:fs/promises")
+      try {await fs.writeFile("inside.txt","denied")} catch(e){inspect(e.code)}
+    """)
+    assert not result.isError and result.value["output"].strip() in {"EPERM", "EACCES"}
+    assert (workspace/"inside.txt").read_text() == "allowed"
+
+
+PNG_SAMPLE = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+
+
+@pytest.mark.parametrize("mode", ["vm-script", "quickjs"])
+async def test_mixed_mcp_images_are_lazy_and_deduplicated(runtime, monkeypatch, mode):
+    host, session, agent = runtime
+    monkeypatch.setenv("DSH_PTC_EXECUTION_MODE", mode)
+    monkeypatch.setenv("DSH_PTC_SCRIPT_PERSISTENCE", "1")
+    host.mcp.upsert_server(dict(id="fixture", name="fixture", transport="http", url="http://127.0.0.1",
+                                tools=[{"name": "frame", "inputSchema": {"type": "object"}}]))
+    calls = []
+
+    async def serve(*args, **kwargs):
+        calls.append(args)
+        pic = {"type": "image", "mimeType": "image/png", "data": PNG_SAMPLE}
+        return {"content": [{"type": "text", "text": "begin"}, pic, {"type": "text", "text": "end"}, pic]}
+
+    monkeypatch.setattr(host.mcp, "call_tool", serve)
+    host.mcp.sync_tools_into(host.registry)
+    agent._effective_schemas()
+    result = await program(runtime, """
+        const mixed = await tools.mcp__fixture__frame({})
+        const pic = mixed.content[1]
+        inspect(mixed.content[0].text, pic.width, mixed.content[2].text, typeof pic.data, typeof mixed._renderedBlocks)
+    """)
+    assert not result.isError, result.content
+    assert result.value["output"].strip() == "begin 1 end undefined undefined"
+    assert not result.value["images"] and not result.additionalContexts
+    assert PNG_SAMPLE not in str(session.events)
+    assert len(list(host.attachments.root.glob("*/*.meta.json"))) == 1
+    shown = await program(runtime, "inspect(pic)")
+    assert len(calls) == 1 and len(shown.value["images"]) == 1
+    ref = shown.value["images"][0].attachment
+    assert host.attachments.to_data_url(ref.attachmentId).endswith(PNG_SAMPLE)
+
+
+async def test_native_cua_returns_image_not_pixels(runtime, monkeypatch):
+    host, _, agent = runtime
+    monkeypatch.setenv("DSH_PTC_EXECUTION_MODE", "vm-script")
+
+    class Capture(ToolDefinition):
+        name = "cua"
+        parameters = {"type": "object"}
+
+        async def execute(self, args, exec_ctx):
+            return {"data": PNG_SAMPLE, "type": "image", "mimeType": "image/png"}
+
+        def render(self, args, value):
+            return host.mcp._project_mcp_content([value], None, "screenshot")
+
+    host.registry.register(Capture())
+    agent._effective_schemas()
+    result = await program(runtime, """
+      const shot = await tools.cua({})
+      inspect(shot instanceof Image,shot.width,typeof shot.data)
+      inspect(shot)
+      inspect("after")
+    """)
+    assert not result.isError, result.content
+    assert "true 1 undefined" in result.value["output"]
+    kinds = [b.type for b in result.content]
+    assert kinds[0] == kinds[-1] == "text" and kinds.count("image") == 1
+    assert PNG_SAMPLE not in str(result.content)
+
+
+async def test_vm_cancellation_settles_nested_approval(runtime, monkeypatch, tmp_path):
+    host, session, _ = runtime
+    monkeypatch.setenv("DSH_PTC_EXECUTION_MODE", "vm-script")
+    monkeypatch.setenv("DSH_PTC_SCRIPT_PERSISTENCE", "1")
+    host.permissions.set_preset(session.id, "read-only")
+    session.append("turn/start", TurnStartData(turn=1))
+    stop = asyncio.Event()
+    task = asyncio.create_task(program(runtime, """
+      await tools.write({path:'stop.txt',content:'x',sandbox_permissions:'workspace-write',justification:'test'})
+    """, stop))
+    request = await pending(host, session)
+    assert request["callId"] == "root:ptc:1"
+    stop.set()
+    result = await asyncio.wait_for(task, 9)
+    assert result.isError and not (tmp_path / "stop.txt").exists()
+    assert not host.ptc_workers and not host.permissions.list_pending(session.id)
+    assert sum(e.type == "tool/ptc-dispatch" for e in session.events) == 1
+
+
+async def test_vm_fails_closed_when_plan_active(runtime, monkeypatch):
+    host, session, _ = runtime
+    monkeypatch.setenv("DSH_PTC_EXECUTION_MODE", "vm-script")
+    host.plan_manager.enter(session.id)
+    result = await program(runtime, "inspect('disallowed')")
+    assert result.error.info.code == "PERMISSION_DENIED"
+    assert not host.ptc_workers
+
+
+async def test_unmapped_image_is_deferred_once(runtime):
+    host, _, agent = runtime
+
+    class Photo(ToolDefinition):
+        name = "unmapped"
+        parameters = {"type": "object"}
+
+        async def execute(self, args, exec_ctx):
+            return {"summary": "one"}
+
+        def render(self, args, value):
+            return host.mcp._project_mcp_content(
+                [{"type": "image", "data": PNG_SAMPLE, "mimeType": "image/png"}], None, self.name)
+
+    host.registry.register(Photo())
+    agent._effective_schemas()
+    result = await program(runtime, "inspect((await tools.unmapped({})).summary)")
+    assert result.value["output"] == "one\n"
+    context, = result.additionalContexts
+    assert context.source.kind == "ptc-mode" and context.content[0].type == "image"
+    assert not result.value["images"] and PNG_SAMPLE not in str(context)
+
+
+async def test_invalid_mcp_image_does_not_receive_a_placeholder(runtime):
+    from dsh.contracts import HarnessError
+    with pytest.raises(HarnessError):
+        runtime[0].mcp._project_mcp_content(
+            [{"type": "image", "data": "bad%%", "mimeType": "image/png"}], None, "fixture")
