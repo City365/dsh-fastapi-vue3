@@ -8,6 +8,7 @@
  * cards. Zero boxed background or chunky status pills on collapsed rows.
  */
 import { computed, ref } from 'vue'
+import { useSessionStore } from '@/stores/session'
 import type { ToolCallData, ToolErrorInfo, ToolResultData } from '@/api/types'
 import DisclosureRow from '@/components/common/DisclosureRow.vue'
 import Icon, { type IconName } from '@/components/common/Icon.vue'
@@ -26,6 +27,23 @@ const props = withDefaults(
 )
 
 const open = ref(false)
+const session = useSessionStore()
+type Dispatch = {
+  rootCallId: string; subCallId: string; name: string; isError?: boolean
+  content?: { text?: string }[]
+}
+const program = computed(() => {
+  if (props.call?.name !== 'run_code') return null
+  const rows = new Map<string, Dispatch>()
+  for (const event of session.events) {
+    if (event.type !== 'tool/ptc-dispatch-start' && event.type !== 'tool/ptc-dispatch') continue
+    const data = event.data as unknown as Dispatch
+    if (data.rootCallId === props.call.callId) rows.set(data.subCallId, data)
+  }
+  let code = props.call.arguments
+  try { code = JSON.parse(code).code } catch { /* Keep malformed source visible. */ }
+  return { code, rows: [...rows.values()] }
+})
 
 const failure = computed<ToolErrorInfo | null>(() => props.result?.error ?? null)
 const card = computed(() => deriveToolCard(props.call ?? null, props.result ?? null, failure.value))
@@ -279,6 +297,13 @@ const todoCounts = computed(() => card.value.counts)
           <p v-else class="generic__empty">（无参数、无输出）</p>
         </div>
 
+        <section v-if="program" class="generic">
+          <details><summary>TypeScript 程序</summary><pre class="generic__output">{{ program.code }}</pre></details>
+          <details v-for="row in program.rows" :key="row.subCallId">
+            <summary>{{ row.name }} · {{ row.isError === undefined ? (running ? '运行中' : '已中断') : row.isError ? '失败' : '完成' }}</summary>
+            <pre class="generic__output">{{ row.content?.map(b => b.text).join('\n') }}</pre>
+          </details>
+        </section>
         <div v-if="unparsed" class="tool__foot">
           <span v-if="call?.callId" class="tool__call-id">{{ call.callId }}</span>
           <span v-if="argBytes > 0">参数 {{ formatExact(argBytes) }} 字节</span>

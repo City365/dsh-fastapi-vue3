@@ -107,7 +107,13 @@ async def test_minimal_preset_restricts_tools_and_prompt(
         for preset_id in ("ptc", "cordis"):
             session = state.create_session(cwd=str(tmp_path), agent_preset=preset_id)
             other_tools = {schema.name for schema in state.agent_for(session.id)._effective_schemas()}
-            assert {"bash", "apply_patch"}.issubset(other_tools)
+            if preset_id == "ptc":
+                assert other_tools == {"run_code"}
+                bindings = state.agent_for(session.id)._tools.entry.bound
+                assert {"bash", "apply_patch"}.issubset(bindings)
+                assert "pwsh" not in bindings
+            else:
+                assert {"bash", "apply_patch"}.issubset(other_tools)
             assert "pwsh" not in other_tools
 
         # Standard reads the live host registry after the Agent is created.

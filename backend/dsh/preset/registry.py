@@ -79,7 +79,7 @@ BUILTIN_PRESETS: tuple[AgentPreset, ...] = (
         description="包含标准模式的所有能力，更适合批量调用工具，并对结果进行筛选、整理、去重、统计或汇总的任务。",
         systemPrompt=(
             "You are DeepSeek Harness running in Programmatic Tool Calling (PTC) mode. "
-            "Prefer structured batch tool calls and programmatic filtering, aggregation, "
+            "Only run_code is directly callable. Use await tools.name(args) and inspect(value). Only inspect output enters context. Prefer filtering, aggregation, "
             "deduplication, and summarization over large result sets."
         ),
         readOnly=False,

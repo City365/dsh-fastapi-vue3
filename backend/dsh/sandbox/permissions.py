@@ -566,7 +566,7 @@ class PermissionManager:
         action = classify_tool_action(tool_name, args)
 
         if plan_mode:
-            if action == "read":
+            if action == "read" or tool_name == "run_code":  # Each guest binding is gated separately.
                 return PolicyEvaluation(outcome="allow", action=action)
             if action == "write" and _is_plan_file_write(args, plan_path=plan_path):
                 return PolicyEvaluation(

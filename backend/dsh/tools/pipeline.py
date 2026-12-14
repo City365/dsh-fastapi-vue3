@@ -169,6 +169,7 @@ class ToolPipeline:
         name: str,
         arguments: str,
         session_id: str,
+        root_call_id: str = "",
         signal: asyncio.Event | None = None,
         cwd: str | None = None,
     ) -> ToolExecutionResult:
@@ -229,6 +230,7 @@ class ToolPipeline:
             name=name,
             arguments=parsed,
             signal=event,
+            root_call_id=root_call_id,
             session_id=session_id,
             cwd=cwd or self._cwd,
         )

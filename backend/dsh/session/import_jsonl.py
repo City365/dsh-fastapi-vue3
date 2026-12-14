@@ -40,6 +40,7 @@ _OBSERVATIONS = frozenset({
     "session/title-llm-request", "subagent/catalog", "subagent/descriptor",
     "subagent/model-selection-policy", "team/member", "team/message/delivered",
     "team/message/queued", "team/mode", "team/task", "todo/write",
+    "tool/ptc-dispatch-start", "tool/ptc-dispatch",
     "tool-workflow/agent-end", "tool-workflow/agent-start", "tool-workflow/run-end",
     "tool-workflow/run-start", "web/deepseek-search-llm-request", "workspace/changes",
 })

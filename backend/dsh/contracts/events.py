@@ -581,6 +581,7 @@ class WorkEvent(_Event):
     """Non-surface facts owned by jobs, workflows and deliverables."""
 
     type: Literal[
+        "tool/ptc-dispatch-start", "tool/ptc-dispatch",
         "job/registered", "job/settled", "deliverables/presented",
         "tool-workflow/run-start", "tool-workflow/run-end",
         "tool-workflow/agent-start", "tool-workflow/agent-end",
@@ -720,6 +721,7 @@ KNOWN_EVENT_TYPES: frozenset[str] = frozenset(
         "llm/retry",
         "llm/retry-started",
         "goal/change",
+        "tool/ptc-dispatch-start", "tool/ptc-dispatch",
         "job/registered",
         "job/settled",
         "deliverables/presented",

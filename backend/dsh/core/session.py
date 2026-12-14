@@ -127,6 +127,8 @@ _EVENT_CLASSES: dict[str, type[BaseModel]] = {
     "llm/retry": LlmRetryEvent,
     "llm/retry-started": LlmRetryStartedEvent,
     "goal/change": GoalChangeEvent,
+    "tool/ptc-dispatch-start": WorkEvent,
+    "tool/ptc-dispatch": WorkEvent,
     "job/registered": WorkEvent,
     "job/settled": WorkEvent,
     "deliverables/presented": WorkEvent,

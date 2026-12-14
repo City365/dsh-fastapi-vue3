@@ -254,6 +254,10 @@ class SkillInvocationSource(_SourceBase):
     name: str
 
 
+class ProgramSource(_SourceBase):
+    kind: Literal["ptc-mode"] = "ptc-mode"
+
+
 class JobNoticeSource(_SourceBase):
     kind: Literal["tool-jobs"] = "tool-jobs"
     form: Literal["notice"] = "notice"
@@ -281,6 +285,7 @@ MessageSource = Annotated[
         SkillCatalogSource,
         SkillInvocationSource,
         ScheduleSource,
+        ProgramSource,
         JobNoticeSource,
     ],
     Field(discriminator="kind"),

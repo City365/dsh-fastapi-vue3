@@ -575,6 +575,9 @@ class Agent:
         if "model" in params:
             options["model"] = self._call_config().model
         base_text = self._prompt.assemble(**options)
+        sdk = getattr(self._tools, "prompt_sdk", None)
+        if callable(sdk):
+            base_text += "\n\n" + sdk()
 
         if self._dynamic_prompt_provider is not None:
             try:

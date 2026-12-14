@@ -607,6 +607,7 @@ class AppState:
         self.plan_manager: PlanManager = PlanManager(home)
         self.commands: SlashCommandRegistry = SlashCommandRegistry()
         self.attachments = attachments
+        self.ptc_workers: set[Any] = set()
         self.workflow_members: set[str] = set()
         self.jobs: JobManager = JobManager()
         self.jobs.session = self.session
@@ -1393,6 +1394,9 @@ class AppState:
         task = self._tasks.pop(session_id, None)
         if task is not None and not task.done():
             task.cancel()
+        for entry in list(self.ptc_workers):
+            if entry.session.id == session_id:
+                asyncio.get_running_loop().create_task(entry.release())
         self._agents.pop(session_id, None)
         self._sessions.pop(session_id, None)
         self._bridged_sessions.discard(session_id)
@@ -1852,6 +1856,12 @@ class AppState:
         if preset is None:
             return None
         workdir = session.header.cwd or self.settings.cwd or str(Path.cwd())
+        if preset.id == "ptc":
+            from dsh.tools.ptc import ProgramRegistry
+
+            registry = ProgramRegistry(self, session)
+            return registry, ToolPipeline(registry, cwd=workdir, policy_gate=self._enforce_tool_policy,
+                                          spill_store=self.spill)
         if preset.id == "standard" and self.windows_standard_tools is not None:
             return self.windows_standard_tools, ToolPipeline(
                 self.windows_standard_tools,
@@ -2618,6 +2628,9 @@ class AppState:
             if not task.done():
                 task.cancel()
         self._tasks.clear()
+        for entry in list(self.ptc_workers):
+            if entry.proc and entry.proc.returncode is None:
+                entry.proc.kill()
         plugins = getattr(self, "plugins", None)
         if plugins is not None:
             plugins.dispose_all()
@@ -2637,6 +2650,7 @@ class AppState:
             if turns:
                 await asyncio.gather(*turns, return_exceptions=True)
             await self.jobs.close_all()
+            await asyncio.gather(*(entry.release() for entry in self.ptc_workers))
             await self.subagents.close_all()
             await self.terminals.close_all()
             await self.persistent_shells.close_all()
