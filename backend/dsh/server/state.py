@@ -3443,7 +3443,8 @@ def build_state(home: Path | None = None) -> AppState:
         try:
             from dsh.tools.desktop import DesktopTool
             desktop = DesktopTool(state, os.environ["DSH_WINDOWS_APPS"].split(";"),
-                                  controls=os.environ.get("DSH_WINDOWS_CONTROL_APPS", "").split(";"))
+                                  controls=os.environ.get("DSH_WINDOWS_CONTROL_APPS", "").split(";"),
+                                  system_apps=os.environ.get("DSH_WINDOWS_SYSTEM_INPUT_APPS", "").split(";"))
             registry.register(desktop)
             state.desktop = desktop
         except (ValueError, OSError) as error:

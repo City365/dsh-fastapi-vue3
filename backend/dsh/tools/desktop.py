@@ -9,7 +9,7 @@ import sys
 import time
 
 from dsh.contracts import HarnessError, ImageBlock, ToolDefinition
-from dsh.tools.desktop_actions import ACTIONS, prepare, tree_options
+from dsh.tools.desktop_actions import ACTIONS, SYSTEM_ONLY, prepare, tree_options
 from dsh.tools.fsio import atomic_write_text
 
 
@@ -24,9 +24,17 @@ async def native(request):
         env={k: os.environ[k] for k in ("SystemRoot", "SystemDrive", "ProgramData", "TEMP", "TMP") if k in os.environ},
         creationflags=0x08000000,
     ))
+    system = request.get("system", False)
     try:
         proc = await asyncio.shield(launch)
-        out, _ = await asyncio.wait_for(proc.communicate(json.dumps(request).encode()), 12)
+        payload = json.dumps(request).encode()
+        if system:
+            # The open pipe is the input lease. EOF cancels the worker, including on host exit.
+            proc.stdin.write(payload + b"\n")
+            await proc.stdin.drain()
+            out = await asyncio.wait_for(proc.stdout.read(), 18)
+        else:
+            out, _ = await asyncio.wait_for(proc.communicate(payload), 12)
         response = json.loads(out)
         if "error" in response:
             raise HarnessError(response["error"], "CUA_ACTION_FAILED" if "method" in request else "CUA_CAPTURE_FAILED")
@@ -36,7 +44,11 @@ async def native(request):
     finally:
         if not launch.cancelled() and (not launch.done() or not launch.exception()):
             proc = await launch
-            if proc.returncode is None:
+            if system:
+                proc.stdin.close()
+                # Never terminate a worker between mouse-down and its finally block.
+                await asyncio.shield(proc.wait())
+            elif proc.returncode is None:
                 try:
                     proc.kill()
                 except ProcessLookupError:
@@ -55,14 +67,15 @@ class DesktopTool(ToolDefinition):
                    "Approved control apps auto-start on selection. For getState and screenshot pass appHandle,windowId. "
                    "Observe before each action. invoke/setValue require both handles, snapshotId, elementId. "
                    "typeText/pressKey need foreground focused Edit. click/mouseMove/scroll require foreground screenshot. "
-                   "Never replay uncertain input.")
+                   "Explicit useSystemInput:true for approved foreground system input, modifiers on pressKey/click; "
+                   "drag(fromX,fromY,toX,toY), paste(text). Observe again after each action. Never replay uncertain input.")
     parameters = {"type": "object", "required": ["method"], "properties": {
         "method": {"type": "string", "enum": [
             "getCapabilities", "listApps", "findApps", "getApp", "listWindows", "screenshot", "getState", "launchApp", "activate", *ACTIONS]},
         "params": {"type": "object"},
     }}
 
-    def __init__(self, host, paths, driver=native, controls=()):
+    def __init__(self, host, paths, driver=native, controls=(), system_apps=()):
         if driver is native and not all(importlib.util.find_spec(m) for m in ("windows_capture", "clr")):
             raise ValueError("Install the Windows desktop extra")
         self.host = host
@@ -79,6 +92,10 @@ class DesktopTool(ToolDefinition):
         self.controls = {str(Path(p).resolve()) for p in controls if p and Path(p).is_absolute()}
         if not self.controls.issubset(self.apps.values()):
             raise ValueError("Control apps must be explicitly listed in DSH_WINDOWS_APPS")
+        self.system_apps = {str(Path(p).resolve()) for p in system_apps if p and Path(p).is_absolute()}
+        if not self.system_apps.issubset(self.controls):
+            raise ValueError("System input requires an explicitly configured control app")
+        self.system_active = False
         self.identities = {p: self.stamp(p) for p in self.controls}
         self.observed = {}
         self.starting = set()
@@ -138,18 +155,20 @@ class DesktopTool(ToolDefinition):
         require(path and Path(path).resolve() == Path(path) and Path(path).is_file())
         sid = ctx.session_id
         control = path in self.controls
+        system = path in self.system_apps
         require(not control or self.stamp(path) == self.identities[path])
         key = next((g["id"] for g in self.visible(sid) if g["path"] == path
-                    and g.get("control") is control and (not control or self.control(g["id"]))), None)
+                    and g.get("system", False) is system and g.get("control") is control and (not control or self.control(g["id"]))), None)
         if not key:
             decision = await self.host.permissions.request_approval(
                 sid, ctx.call_id, "cua.getApp", {"app": path},
-                reason=(("允许启动及激活应用、操作界面元素、点击、滚动和输入文字。" if control else "仅允许观察。")
+                reason=(("允许全局键鼠输入、组合键、拖拽及临时替换剪贴板粘贴。" if system else "")
+                        + ("允许启动及激活应用、操作界面元素、点击、滚动和输入文字。" if control else "仅允许观察。")
                         + "可将窗口标题、辅助功能树和截图发送给模型。可在协作面板撤销。"),
                 session=ctx.session, signal=ctx.signal)
             require(decision.allowed and decision.scope in ("session", "profile") and not ctx.signal.is_set())
             key = secrets.token_hex(16)
-            self.save({**self.grants, key: dict(path=path, control=control, stamp=self.identities.get(path),
+            self.save({**self.grants, key: dict(path=path, control=control, system=system, stamp=self.identities.get(path),
                                               session=sid if decision.scope == "session" else None)})
         running = await self.run_driver(ctx, key, dict(path=path, statusOnly=True))
         if running:
@@ -210,7 +229,9 @@ class DesktopTool(ToolDefinition):
             methods = self.parameters["properties"]["method"]["enum"]
             if not self.controls:
                 methods = [m for m in methods if m not in (*ACTIONS, "activate", "launchApp")]
-            return dict(platform="windows", appLevelAccessibility=False, systemInput=False,
+            if not self.system_apps:
+                methods = [m for m in methods if m not in SYSTEM_ONLY]
+            return dict(platform="windows", appLevelAccessibility=False, systemInput=bool(self.system_apps),
                         keyboard=["window"] if self.controls else [],
                         sessionLocked=None, browser=False, coordinateSpace="screenshot-pixels",
                         permissions=dict(accessibility=bool(self.visible(sid)), screenRecording=bool(self.visible(sid))),
@@ -275,7 +296,16 @@ class DesktopTool(ToolDefinition):
         else:
             require(method == "listWindows")
 
-        result = await self.run_driver(ctx, key, request)
+        if request.get("system"):
+            require(self.grants[key].get("system") is True and path in self.system_apps and not self.system_active)
+            self.system_active = True
+            try:
+                result = await self.run_driver(ctx, key, request)
+            finally:
+                self.system_active = False
+        else:
+            require(not self.system_active or method not in (*ACTIONS, "activate"))
+            result = await self.run_driver(ctx, key, request)
         if method == "listWindows":
             self.observed.pop(handle, None)
             previous = {tuple(t): k for k, t in self.windows.get(handle, {}).items()}

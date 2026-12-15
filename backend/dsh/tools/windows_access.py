@@ -134,7 +134,13 @@ def action(hwnd, token, request, verify):
         if not user.SendMessageTimeoutW(owned(handle), msg, key, data, 0x22, 300, c.byref(result)):
             raise ValueError("INPUT_UNCONFIRMED")
 
+    def system_input(guard):
+        from windows_input import Desktop, Transaction
+        return Transaction(Desktop(hwnd, guard)).run(request)
+
     check()
+    if request.get("system") and "elementFocus" not in request:
+        return system_input(check)
     if "element" in request:
         element = automation(hwnd, token[1], request["options"], request["element"])
         from System.Windows.Automation import InvokePattern, ValuePattern
@@ -146,7 +152,7 @@ def action(hwnd, token, request, verify):
             pattern = element.GetCurrentPattern(InvokePattern.Pattern)
             check()
             pattern.Invoke()
-    elif method in ("typeText", "pressKey"):
+    elif method in ("typeText", "pressKey", "paste"):
         # GUITHREADINFO contains six HWNDs and a RECT.
         class GuiInfo(c.Structure):
             _fields_ = [("size", w.DWORD), ("flags", w.DWORD), ("handles", w.HWND * 6), ("rect", w.RECT)]
@@ -160,8 +166,16 @@ def action(hwnd, token, request, verify):
 
         handle = focused()
         element = automation(hwnd, token[1], request["options"], request["elementFocus"])
-        if element.Current.NativeWindowHandle != handle or not element.Current.HasKeyboardFocus:
+        if element.Current.NativeWindowHandle != handle:
+            raise ValueError("FOCUSED_HANDLE_MISMATCH")
+        if not element.Current.HasKeyboardFocus:
             raise ValueError("FOCUS_CHANGED")
+        if request.get("system"):
+            def check_focus():
+                check()
+                if focused() != handle or element.Current.IsPassword or not element.Current.HasKeyboardFocus:
+                    raise ValueError("FOCUS_CHANGED")
+            return system_input(check_focus)
         if method == "typeText":
             raw = params["text"].encode("utf-16-le")
             for i in range(0, len(raw), 2):

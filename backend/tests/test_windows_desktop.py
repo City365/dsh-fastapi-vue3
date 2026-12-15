@@ -326,3 +326,21 @@ async def test_changed_binary_loses_control(control):
     with pytest.raises(HarnessError):
         await invoke(tool, ctx, "typeText", **p, text="K4")
     assert tool.driver.calls[-1]["method"] == "getState"
+
+async def test_system_input_needs_explicit_new_grant(control):
+    old, ctx, p = control
+    paths = list(old.apps.values())
+    await invoke(old, ctx, "getState", **p)
+    with pytest.raises(HarnessError):
+        await invoke(old, ctx, "paste", **p, text="TEST")
+    tool = DesktopTool(old.host, paths, ControlDriver(), controls=paths, system_apps=paths)
+    with pytest.raises(HarnessError):
+        await grant(tool, ctx, "deny")
+    assert not tool.driver.calls
+    app = await grant(tool, ctx)
+    window, = await invoke(tool, ctx, "listWindows", **app)
+    params = dict(appHandle=app["appHandle"], windowId=window["windowId"])
+    await invoke(tool, ctx, "getState", **params)
+    assert (await invoke(tool, ctx, "paste", **params, text="TEST"))["dispatched"]
+    assert tool.driver.calls[-1]["system"]
+    assert not tool.system_active
