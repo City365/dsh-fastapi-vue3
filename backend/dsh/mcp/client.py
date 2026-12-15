@@ -188,6 +188,9 @@ class McpBridgedTool(ToolDefinition):
             payload,
             signal=exec_ctx.signal,
         )
+        return self.project_result(raw_result)
+
+    def project_result(self, raw_result: dict[str, Any]) -> dict[str, Any]:
         content_items = raw_result.get("content") if isinstance(raw_result, dict) else None
         if not isinstance(content_items, list):
             content_items = []

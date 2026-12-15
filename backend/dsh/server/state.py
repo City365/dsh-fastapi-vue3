@@ -578,6 +578,7 @@ class AppState:
         self.settings = settings
         self.store = store
         self.llm = llm
+        self.browser = None
         self.registry = registry
         self.pipeline = pipeline
         self.prompt = prompt
@@ -1397,6 +1398,8 @@ class AppState:
         for entry in list(self.ptc_workers):
             if entry.session.id == session_id:
                 asyncio.get_running_loop().create_task(entry.release())
+        if self.browser:
+            self.browser.release(session_id)
         self._agents.pop(session_id, None)
         self._sessions.pop(session_id, None)
         self._bridged_sessions.discard(session_id)
@@ -2592,6 +2595,8 @@ class AppState:
         :param session_id: session to interrupt.
         """
         agent = self.agent_for(session_id)
+        if self.browser:
+            self.browser.release(session_id)
         self.goals.armed.discard(session_id)
         if session_id in self.goals.attempts:
             goal = self.goals.get(session_id)
@@ -2624,6 +2629,8 @@ class AppState:
 
     def close(self) -> None:
         """Cancel every background turn and dispose the runtime context."""
+        if self.browser:
+            self.browser.close()
         for task in list(self._tasks.values()):
             if not task.done():
                 task.cancel()
@@ -2649,6 +2656,8 @@ class AppState:
                 task.cancel()
             if turns:
                 await asyncio.gather(*turns, return_exceptions=True)
+            if self.browser:
+                await self.browser.close_all()
             await self.jobs.close_all()
             await asyncio.gather(*(entry.release() for entry in self.ptc_workers))
             await self.subagents.close_all()
@@ -3454,6 +3463,15 @@ def build_state(home: Path | None = None) -> AppState:
         state.mcp.sync_tools_into(registry)
     except Exception as error:  # noqa: BLE001 - bad MCP cache must not crash server startup
         warnings.append(f"mcp: {error}")
+
+    if os.environ.get("DSH_BROWSER_ORIGINS"):
+        try:
+            from dsh.tools.browser import BrowserProvider
+            browser = BrowserProvider(state, os.environ["DSH_BROWSER_ORIGINS"])
+            browser.install()
+            state.browser = browser
+        except Exception as error:
+            warnings.append(f"browser-use: {error}")
 
     state.adapters = {
         getattr(adapter, "provider", getattr(adapter, "name", "adapter")): adapter

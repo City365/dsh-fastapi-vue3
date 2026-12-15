@@ -172,7 +172,7 @@ async function handleDecision(decision: ApprovalDecision): Promise<void> {
             @click="handleDecision('allow_once')"
           >
             <Icon name="check" :size="14" />
-            <span>允许一次</span>
+            <span>{{ activeApproval.toolName === 'browser.open' ? '允许本次浏览器连接' : '允许一次' }}</span>
           </button>
         </div>
       </div>

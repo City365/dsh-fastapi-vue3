@@ -14,6 +14,7 @@ const interaction = useInteractionStore()
 const parent = computed(() => session.header?.origin === 'subagent' && session.header.parentSession)
 const enabled = computed(() => interaction.teamModeOf(sid))
 const children = ref<Child[]>([])
+const browser = ref<{origins: string[]; active: boolean}>()
 const grants = ref<{id: string; path: string; control?: boolean; system?: boolean; session: string | null}[]>([])
 const tasks = ref<Task[]>([])
 const open = ref(false)
@@ -30,12 +31,14 @@ let version = 0
 async function refresh() {
   const current = ++version
   try {
-    const [agents, board, desktop] = await Promise.all([
+    const [agents, board, desktop, web] = await Promise.all([
       request<{subagents: Child[]}>(base + '/subagents'),
       enabled.value ? request<{tasks: Task[]}>(base + '/team/tasks') : {tasks: []},
       request<{grants: typeof grants.value}>(base + '/desktop-grants'),
+      request<{origins: string[]; active: boolean}>(base + '/browser'),
     ])
     if (version === current) {
+      browser.value = web
       grants.value = desktop.grants
       children.value = agents.subagents
       tasks.value = board.tasks
@@ -87,6 +90,11 @@ function update(task: Task, status: string) {
         <button :disabled="busy" @click="run(() => interaction.setTeamMode(sid, !enabled))">
           {{ enabled ? '关闭团队协作' : '开启团队协作' }}
         </button>
+      </div>
+      <div v-if="browser?.origins.length" class="row">
+        <span style="overflow-wrap:anywhere">独立浏览器 · {{ browser.active ? '已授权' : '未连接' }} · {{ browser.origins.join('、') }}</span>
+        <button v-if="browser.active" :disabled="busy"
+          @click="run(() => request(base + '/browser', {method: 'DELETE'}))">关闭隔离浏览器</button>
       </div>
       <div v-for="grant in grants" :key="grant.id" class="row">
         <span style="overflow-wrap:anywhere">{{ grant.system ? '全局键鼠与粘贴' : grant.control ? '应用启动与控制' : '窗口观察' }} · {{ grant.session ? '本会话' : '所有会话' }} · {{ grant.path }}</span>

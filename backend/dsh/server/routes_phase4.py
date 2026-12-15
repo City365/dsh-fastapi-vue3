@@ -453,6 +453,21 @@ async def download_attachment(attachment_id: str, request: Request) -> Any:
     )
 
 
+@router.get("/sessions/{session_id}/browser")
+async def browser_status(session_id: str, request: Request):
+    browser = getattr(request.app.state.dsh, "browser", None)
+    connection = browser.connections.get(session_id) if browser else None
+    return {"origins": browser.origins if browser else [], "active": bool(connection and connection.process)}
+
+
+@router.delete("/sessions/{session_id}/browser")
+async def close_browser(session_id: str, request: Request):
+    browser = getattr(request.app.state.dsh, "browser", None)
+    if browser:
+        browser.release(session_id)
+    return {"ok": True}
+
+
 @router.get("/sessions/{session_id}/desktop-grants")
 async def desktop_grants(session_id: str, request: Request):
     tool = getattr(request.app.state.dsh, "desktop", None)

@@ -41,5 +41,8 @@
     "typescript": "^5.8.3",
     "vite": "^7.0.0",
     "vue-tsc": "^3.0.1"
+  },
+  "optionalDependencies": {
+    "@playwright/mcp": "0.0.80"
   }
 }
