@@ -24,7 +24,7 @@ export interface SessionTeamModeResponse {
   inherited?: boolean
 }
 
-export type ApprovalDecision = 'allow_once' | 'deny'
+export type ApprovalDecision = 'allow_profile' | 'allow_session' | 'allow_once' | 'deny'
 
 export interface PendingApproval {
   id: string

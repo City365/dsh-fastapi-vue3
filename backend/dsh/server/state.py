@@ -3439,6 +3439,15 @@ def build_state(home: Path | None = None) -> AppState:
         if registry.resolve(extra_tool.name) is None:
             registry.register(extra_tool)
 
+    if sys.platform == "win32" and os.environ.get("DSH_WINDOWS_APPS"):
+        try:
+            from dsh.tools.desktop import DesktopTool
+            desktop = DesktopTool(state, os.environ["DSH_WINDOWS_APPS"].split(";"))
+            registry.register(desktop)
+            state.desktop = desktop
+        except (ValueError, OSError) as error:
+            warnings.append(f"desktop: {error}")
+
     try:
         state.mcp.sync_tools_into(registry)
     except Exception as error:  # noqa: BLE001 - bad MCP cache must not crash server startup

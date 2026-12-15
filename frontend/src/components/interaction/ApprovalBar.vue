@@ -159,7 +159,13 @@ async function handleDecision(decision: ApprovalDecision): Promise<void> {
         </button>
 
         <div class="approval-card__actions-right">
-          <button
+          <template v-if="activeApproval.toolName === 'cua.getApp'">
+            <button type="button" class="approval-btn" :disabled="submitting"
+              @click="handleDecision('allow_profile')">允许所有会话</button>
+            <button type="button" class="approval-btn approval-btn--primary" :disabled="submitting"
+              @click="handleDecision('allow_session')">仅允许本会话</button>
+          </template>
+          <button v-else
             type="button"
             class="approval-btn approval-btn--primary"
             :disabled="submitting"

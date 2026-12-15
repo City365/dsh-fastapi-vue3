@@ -292,7 +292,7 @@ const todoCounts = computed(() => card.value.counts)
             </ul>
           </template>
 
-          <template v-if="program && !failed && result?.message?.content?.length">
+          <template v-if="(program || call?.name === 'cua') && !failed && result?.message?.content?.length">
             <template v-for="(block, i) in result.message.content" :key="i">
               <img v-if="block.type === 'image'" class="ptc-image" loading="lazy" alt="程序输出图片"
                    :src="attachmentUrl(block.attachment.attachmentId)" />

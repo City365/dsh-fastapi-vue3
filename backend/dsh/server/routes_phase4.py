@@ -451,3 +451,18 @@ async def download_attachment(attachment_id: str, request: Request) -> Any:
             "Content-Disposition": f"inline; filename*=UTF-8''{encoded_name}",
         },
     )
+
+
+@router.get("/sessions/{session_id}/desktop-grants")
+async def desktop_grants(session_id: str, request: Request):
+    tool = getattr(request.app.state.dsh, "desktop", None)
+    return {"grants": tool.visible(session_id) if tool else []}
+
+
+@router.delete("/sessions/{session_id}/desktop-grants/{grant_id}")
+async def revoke_desktop(session_id: str, grant_id: str, request: Request):
+    tool = getattr(request.app.state.dsh, "desktop", None)
+    if not tool or not any(g["id"] == grant_id for g in tool.visible(session_id)):
+        return JSONResponse({"error": "Grant not found"}, status_code=404)
+    tool.revoke(session_id, grant_id)
+    return {"ok": True}

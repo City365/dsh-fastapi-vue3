@@ -42,7 +42,7 @@ logger = logging.getLogger("dsh.sandbox.permissions")
 PermissionPreset = SandboxMode
 ToolActionCategory = Literal["read", "write", "execute", "network"]
 PolicyOutcome = Literal["allow", "ask", "deny"]
-ApprovalDecisionKind = Literal["allow_once", "allowed-once", "deny", "rejected"]
+ApprovalDecisionKind = Literal["allow_session", "allow_profile", "allow_once", "allowed-once", "deny", "rejected"]
 ApprovalStatus = Literal["pending", "approved", "denied", "cancelled", "timeout"]
 
 PERMISSION_PRESETS: tuple[PermissionPreset, ...] = (
@@ -272,6 +272,7 @@ class ApprovalDecision:
     note: str = ""
     approvalId: str = ""
     resolvedAt: int = field(default_factory=_now_ms)
+    scope: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -833,6 +834,13 @@ class PermissionManager:
         note: str = "",
     ) -> ApprovalDecision:
         """Resolve a pending approval request with a one-shot decision and wake the awaiter."""
+        scope = {"allow_session": "session", "allow_profile": "profile"}.get(decision)
+        if scope:
+            pending = self._pending.get(session_id, {}).get(approval_id)
+            if not pending or pending[0].toolName != "cua.getApp":
+                raise HarnessError("Invalid desktop approval", "INVALID_DECISION")
+            decision = "allow_once"
+            note = f"Desktop grant ({scope})"
         mapped = _DECISION_TO_OUTCOME.get(decision)
         if mapped is None:
             raise HarnessError(
@@ -862,6 +870,7 @@ class PermissionManager:
         req.resolvedAt = now
 
         result = ApprovalDecision(
+            scope=scope,
             decision=canonical_decision,
             outcome=outcome,
             allowed=allowed,
