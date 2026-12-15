@@ -36,7 +36,7 @@ def references(value):
 
 def program_value(run, name, result):
     value = result.value
-    if isinstance(value, dict) and name.startswith("mcp__"):
+    if isinstance(value, dict) and name.startswith(("mcp__", "stagehand_")):
         value = {k: v for k, v in value.items() if k != "_renderedBlocks"}
     value = to_jsonable_python(value)
     images = {b.attachment.attachmentId: b for b in result.content if b.type == "image"}

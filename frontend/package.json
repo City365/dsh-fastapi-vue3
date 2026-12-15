@@ -43,6 +43,9 @@
     "vue-tsc": "^3.0.1"
   },
   "optionalDependencies": {
-    "@playwright/mcp": "0.0.80"
+    "@browserbasehq/stagehand": "4.4.0",
+    "@playwright/mcp": "0.0.80",
+    "chrome-devtools-mcp": "1.9.0",
+    "zod": "4.6.6"
   }
 }

@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -70,6 +71,11 @@ def site():
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html")
             self.end_headers()
+            if self.path == "/account":
+                title = "Signed in QA42" if "fixture=test-user" in self.headers.get("Cookie", "") else "Guest"
+                self.wfile.write(f"""<title>{title}</title><h1>{title}</h1>
+                    <form action="/sent"><button>Submit</button></form>""".encode())
+                return
             self.wfile.write(b"""<title>Browser check</title><input aria-label="Code">
                 <button onclick="location.href='/sent'">Submit</button>
                 <script>document.querySelector('input').value=localStorage.code||'';
@@ -189,5 +195,155 @@ async def test_no_approval_leaks_on_cancel_plan_or_stale_session(tmp_path, monke
         host.delete_session(sid)
         with pytest.raises(HarnessError):
             await host.browser.call("browser_snapshot", {}, ctx)
+    finally:
+        await host.close_async()
+
+
+@pytest.mark.parametrize("endpoint", ["http://example.org:9000", "ws://localhost:1234/devtools/page/id",
+                                     "http://u@127.0.0.1:1234", "http://127.0.0.1:0", "file:///x"])
+def test_only_local_browser_endpoints(endpoint):
+    from dsh.tools.browser import endpoint_from
+    assert endpoint_from("ws://localhost:1234/devtools/browser/abcd")
+    with pytest.raises(ValueError):
+        endpoint_from(endpoint)
+
+
+@pytest.fixture
+async def external_browser(tmp_path, site):
+    if not os.getenv("DSH_BROWSER_EXECUTABLE"):
+        pytest.skip("Requires dedicated Chromium")
+    proc = await asyncio.create_subprocess_exec(
+        shutil.which("node"), str(Path(__file__).with_name("browser_fixture.cjs")),
+        str(tmp_path / "profile"), site[0], stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+    try:
+        endpoint = (await asyncio.wait_for(proc.stdout.readline(), 20)).decode().strip()
+        assert endpoint.startswith("http://127.0.0.1:")
+        yield proc, endpoint
+    finally:
+        if proc.returncode is None:
+            proc.stdin.close()
+            await asyncio.wait_for(proc.wait(), 12)
+
+
+@pytest.mark.parametrize("provider,method", [
+    ("playwright-mcp", "mcp__playwright-mcp__browser_snapshot"),
+    ("chrome-devtools-mcp", "mcp__chrome-devtools-mcp__take_snapshot"),
+    ("stagehand", "stagehand_tabs"),
+])
+async def test_attach_login_lease_release_and_reconnect(tmp_path, site, external_browser, monkeypatch,
+                                                         provider, method):
+    proc, endpoint = external_browser
+    monkeypatch.setenv("DSH_BROWSER_PROVIDER", provider)
+    monkeypatch.setenv("DSH_BROWSER_MODE", "attach")
+    monkeypatch.setenv("DSH_BROWSER_ENDPOINT", endpoint)
+    monkeypatch.setenv("DSH_BROWSER_ORIGINS", site[0])
+    monkeypatch.setenv("DSH_STAGEHAND_MODEL", "deepseek/deepseek-flash")
+    monkeypatch.setenv("DSH_STAGEHAND_MODEL_API_KEY", "test-only-no-inference")
+    host = build_state(tmp_path / "home")
+    try:
+        tool = host.registry.resolve(method)
+        assert tool
+        one, two = context(host), context(host)
+        args = dict(action="list") if provider == "stagehand" else {}
+
+        async def attach(ctx):
+            value = await approve(host, ctx, asyncio.create_task(tool.execute(args, ctx)))
+            assert "Signed in QA42" in str(value["content"])
+
+        await attach(one)
+        with pytest.raises(HarnessError, match="reserved"):
+            await tool.execute(args, two)
+        assert not host.permissions.list_pending(two.session_id)
+        with pytest.raises(HarnessError):
+            await tool.execute(dict(**args, endpoint="http://localhost:1"), one)
+        if provider == "chrome-devtools-mcp":
+            wait = host.registry.resolve("mcp__chrome-devtools-mcp__wait_for")
+            pending = asyncio.create_task(wait.execute(dict(text=["never matches"], timeout=30000), one))
+            await asyncio.sleep(.3)
+            assert not pending.done()
+            host.interrupt(one.session_id)
+            with pytest.raises(HarnessError):
+                await asyncio.wait_for(pending, 3)
+        else:
+            host.browser.release(one.session_id)
+        if host.browser.closing:
+            await asyncio.wait_for(asyncio.gather(*host.browser.closing), 8)
+        proc.stdin.write(b"check\n")
+        assert json.loads(await asyncio.wait_for(proc.stdout.readline(), 5)) == dict(
+            open=True, signedIn=True, count=1)
+        await attach(two)
+    finally:
+        await host.close_async()
+
+
+@pytest.mark.parametrize("provider", ["stagehand", "chrome-devtools-mcp"])
+async def test_launch_native_browser_methods(tmp_path, monkeypatch, site, provider):
+    if not os.getenv("DSH_BROWSER_EXECUTABLE"):
+        pytest.skip("Requires dedicated Chromium with extension support")
+    monkeypatch.setenv("DSH_BROWSER_ORIGINS", site[0])
+    monkeypatch.setenv("DSH_BROWSER_PROVIDER", provider)
+    monkeypatch.setenv("DSH_STAGEHAND_MODEL", "deepseek/deepseek-flash")
+    monkeypatch.setenv("DSH_STAGEHAND_MODEL_API_KEY", "test-only-no-inference")
+    host = build_state(tmp_path / "home")
+    try:
+        ctx = context(host)
+        native = provider == "stagehand"
+
+        async def call(method, **args):
+            tool = host.registry.resolve(("stagehand_" if native else "mcp__chrome-devtools-mcp__") + method)
+            assert tool
+            return (await tool.execute(args, ctx))["content"]
+
+        nav = "navigate" if native else "navigate_page"
+        first = asyncio.create_task(call(nav, url=site[0] + "/account"))
+        assert "Guest" in str(await approve(host, ctx, first))
+        with pytest.raises(HarnessError, match="BROWSER_DENIED"):
+            await call(nav, url="https://other.invalid/")
+        with pytest.raises(HarnessError, match="BROWSER_DENIED"):
+            await call(nav, url=site[0], initScript="invalid")
+        image = await call("screenshot" if native else "take_screenshot")
+        assert any("attachment" in item and "data" not in item for item in image)
+        if native:
+            with pytest.raises(HarnessError, match="STAGEHAND_TAB_NOT_FOUND"):
+                await call("screenshot", pageId="missing")
+            for method in ["act", "observe", "extract"]:
+                with pytest.raises(HarnessError, match="INVALID_ARGS"):
+                    await call(method, instruction="")
+        else:
+            assert "Guest" in str(await call("take_snapshot"))
+            assert not host.registry.resolve("mcp__chrome-devtools-mcp__evaluate_script")
+    finally:
+        await host.close_async()
+
+
+def test_no_implicit_attach_or_model(monkeypatch):
+    monkeypatch.setenv("DSH_BROWSER_MODE", "attach")
+    monkeypatch.delenv("DSH_BROWSER_ENDPOINT", raising=False)
+    with pytest.raises(ValueError):
+        BrowserProvider(None, "https://example.org")
+    monkeypatch.setenv("DSH_BROWSER_MODE", "launch")
+    monkeypatch.setenv("DSH_BROWSER_PROVIDER", "stagehand")
+    monkeypatch.delenv("DSH_STAGEHAND_MODEL_API_KEY", raising=False)
+    with pytest.raises(ValueError, match="explicit model"):
+        BrowserProvider(None, "https://example.org")
+
+
+async def test_stagehand_act_on_existing_document_without_refresh(tmp_path, site, external_browser, monkeypatch):
+    _, endpoint = external_browser
+    monkeypatch.setenv("DSH_BROWSER_PROVIDER", "stagehand")
+    monkeypatch.setenv("DSH_BROWSER_MODE", "attach")
+    monkeypatch.setenv("DSH_BROWSER_ENDPOINT", endpoint)
+    monkeypatch.setenv("DSH_BROWSER_ORIGINS", site[0])
+    monkeypatch.setenv("DSH_STAGEHAND_MODEL", "deepseek/deepseek-flash")
+    monkeypatch.setenv("DSH_STAGEHAND_MODEL_API_KEY", "test-only")
+    host = build_state(tmp_path / "home")
+    try:
+        host.browser.command[1] = str(Path(__file__).with_name("stagehand_action.cjs"))
+        ctx = context(host)
+        task = asyncio.create_task(host.registry.resolve("stagehand_act").execute(
+            {"instruction": "Click Submit once"}, ctx))
+        await approve(host, ctx, task)
+        assert site[1].count("/account") == 1
+        assert sum(1 for path in site[1] if path.startswith("/sent")) == 1
     finally:
         await host.close_async()

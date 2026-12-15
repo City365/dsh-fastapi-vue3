@@ -457,7 +457,10 @@ async def download_attachment(attachment_id: str, request: Request) -> Any:
 async def browser_status(session_id: str, request: Request):
     browser = getattr(request.app.state.dsh, "browser", None)
     connection = browser.connections.get(session_id) if browser else None
-    return {"origins": browser.origins if browser else [], "active": bool(connection and connection.process)}
+    return {"origins": browser.origins if browser else [], "active": bool(connection and connection.process),
+            "cleanupFailed": bool(browser and browser.endpoint and browser.cleanup_failed),
+            "provider": browser.name if browser else None, "attached": bool(browser and browser.endpoint),
+            "busy": bool(browser and browser.endpoint and not connection and (browser.connections or browser.closing))}
 
 
 @router.delete("/sessions/{session_id}/browser")

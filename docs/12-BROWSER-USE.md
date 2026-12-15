@@ -1,25 +1,40 @@
-# Browser Use 验收与使用范围
+# Browser Use 使用范围与复验
 
-基线为本机 dsh-v0.2.3-alpha.3 的 docs/subsystems/browser-use.zh.md 和 packages/experimental/browser-use-playwright-mcp。当前移植覆盖 Playwright MCP 0.0.80 启动独立 Chromium 的路径。
+基线为本机 dsh-v0.2.3-alpha.3 的 docs/subsystems/browser-use.zh.md 及 packages/experimental/browser-use-*。同一个服务实例只启用一个后端。没有配置站点时不探测 Node，不注册工具。依赖缺失或配置错误进入启动警告，常规会话可继续使用。
 
-## 开启
+## 选择后端
 
-1. 在 frontend 目录安装锁文件依赖，保留 optionalDependencies。后端运行环境需要 Node 及 frontend/scripts/browser-use.cjs 和对应依赖。指定 DSH_BROWSER_EXECUTABLE 指向专用 Chromium 的绝对路径，或预先准备该 MCP 所用 Playwright 版本的默认浏览器。
-2. 在启动服务的环境中设置 DSH_BROWSER_ORIGINS，例如 `http://127.0.0.1:18893;https://example.org`。只填可信站点的协议、主机名和端口。不接受通配符、路径、账号密码。未设置时不探测 Node，也不注册工具。加载失败写入启动警告，常规聊天可以继续。
-3. 在允许 MCP 的普通用户会话内请求打开目标页面。首次操作时检查审批卡上的全部站点。批准会允许模型在本次连接中访问这些站点、读取页面和截图、填表并提交。后续操作不会逐项询问。可从「子智能体与团队」关闭隔离浏览器。
-4. 使用 `mcp__playwright-mcp__browser_navigate` 导航后，显式调用 `browser_snapshot` 读取可访问性树。点击和输入使用最新的 target 编号。导航后可能出现 f1e2 这类带帧前缀的编号。截图复用 MCP 附件处理，PTC 程序值只拿引用。
+在 frontend 安装锁文件依赖并保留 optionalDependencies。后端运行环境需要 Node、frontend/scripts/browser-*.cjs 和对应的 node_modules。宿主启动前设置以下环境变量。
 
-## 权限和中断
+| 配置 | 含义 |
+|---|---|
+| DSH_BROWSER_ORIGINS | 可信 HTTP(S) 站点，用分号分隔。例如 `http://127.0.0.1:18896;https://example.org`。不接收通配符、路径或账号密码。 |
+| DSH_BROWSER_PROVIDER | 默认 playwright-mcp。可选 chrome-devtools-mcp、stagehand。 |
+| DSH_BROWSER_MODE | 默认 launch，独立启动临时无头 Chromium。attach 复用专用浏览器已有页面和登录态。 |
+| DSH_BROWSER_EXECUTABLE | launch 模式下可指定专用 Chromium 的绝对路径，否则使用依赖所对应的 Playwright Chromium。 |
+| DSH_BROWSER_ENDPOINT | 仅 attach 必填。只允许 127.0.0.1 或 localhost 的 HTTP 调试根地址或 WS 浏览器端点，须显式给出端口。禁止页面级端点、远程主机和 HTTP 发现跳转。 |
+| DSH_STAGEHAND_MODEL | Stagehand 必填。可选 SDK 支持的原生模型名或本项目扩展的 `deepseek/deepseek-flash`。 |
+| DSH_STAGEHAND_MODEL_API_KEY | Stagehand 必填。独立提供，不从主会话自动获取。不要写入版本库或消息。 |
 
-- 每个运行中的会话独占一条串行连接。前端刷新可以继续使用服务端的活跃连接。分支和服务重启不继承浏览器状态。计划模式、子智能体、员工目录和非用户来源不能使用。旧会话对象不能使用同 ID 的新会话连接。
-- 停止、主动关闭、删除会话和服务关闭会释放连接。未执行的排队操作随连接取消。超时和断连不自动重放。已送达的点击、输入或提交无法撤销，恢复前请先查实际回执。
-- 只暴露 16 个工具，涵盖前进到指定地址、后退、标签页、页面结构、截图、输入、点击、悬停、拖放、选择、表单、按键、对话框、调整尺寸、等待与关闭。排除任意脚本、文件上传及模型指定输出路径。禁止下载保存、Service Worker、页面 WebSocket 和 HTTP 跳转。跨站资源需分别列入许可范围。依赖单点登录跳转、长连接或未授权 CDN 的站点可能无法正常使用。
-- 站点过滤只覆盖本适配器的浏览器请求，不提供操作系统级网络隔离。网页内容按不可信输入处理。请勿将后台管理接口或带真实登录态的敏感服务加入测试范围。其他 MCP、终端和网络工具各自遵循原有权限策略。
+- Playwright MCP 0.0.80 开放 16 个工具。导航后显式调用 browser_snapshot 读取最新控件编号，跨页后编号会变化。
+- Chrome DevTools MCP 1.9.0 开放 17 个页面控制工具。用 list_pages 和 take_snapshot 检查当前页，使用快照中的 uid 操作。两个 MCP 工具前缀分别为 `mcp__playwright-mcp__` 与 `mcp__chrome-devtools-mcp__`。
+- Stagehand 4.4.0 提供 stagehand_navigate、stagehand_tabs、stagehand_screenshot、stagehand_act、stagehand_observe 和 stagehand_extract。原生配置通过 SDK 扩展发送模型请求。DeepSeek 使用 SDK 的 ClientLLM 文本回调，固定访问官方接口，不支持自定义端点、图片输入或独立工具调用。推理产生额外费用，未计入主会话统计。截图由原有附件机制处理。
+- Stagehand 需要支持 Extensions.getExtensions 和加载扩展的 Chromium。启动模式仅允许随包扩展的来源访问调试接口。附加时专用浏览器须已支持该扩展及其调试连接。扩展具有网页访问和调试权限，请勿使用日常浏览器。对扩展加载前已打开的页面，执行 act 前在获准标签页的扩展隔离环境补载随包定位脚本，不刷新原页面。断开不卸载外部浏览器的扩展。
 
-## 与原版的差异和复验
+## 权限与中断
 
-当前使用宿主环境配置和首次调用审批，启动时只读取工具目录。原版按 profile/preset 激活并在创建 Agent 时初始化客户端。尚未接入外部浏览器附加模式、Chrome DevTools MCP、Stagehand、浏览器 MCP 资源和服务端指令。
+1. 在允许 MCP 的普通用户会话里请求浏览器操作。审批卡列出后端、授权站点和登录复用说明。批准后，本次连接可以读取页面、截图、填写并提交表单，后续动作不再逐一询问。计划模式、子智能体、员工目录与非用户来源受限制。
+2. launch 连接按会话隔离。attach 只允许单个活跃会话独占专用浏览器，要求仅有一个上下文，且所有标签页均为已许可站点或 about:blank。审批等待期间与断开清理期间也占用连接。其他会话收到 BROWSER_BUSY，不能替所有者断开。互斥仅覆盖当前宿主实例，无法限制其他程序。请勿同时手动操作。
+3. 从「子智能体与团队」关闭或断开。点停止、删除会话、关闭服务也触发清理。外部浏览器继续运行，之前的登录、页面修改与已提交的操作保留。中断不保证撤销已送达的动作，已发出的模型请求可能继续计费。先检查页面或回执再决定下一步。超时、断连不自动重放，外部连接清理失败会阻止继续附加，需检查后重启服务。
+4. 刷新前端可以继续使用活跃连接。分支和服务重启不从日志恢复授权。重新批准附加后仍能看到外部浏览器的实际状态。
+5. 站点检查覆盖适配器的页面和可拦截的网络请求，阻止 HTTP 跳转、页面 WebSocket 和未授权地址。启动时禁用 Service Worker 和下载保存，外部已有扩展、Service Worker 及第三方客户端不在完整管控范围。没有操作系统级网络隔离。勿授权敏感后台或个人资料目录。浏览器接口不开放任意脚本、模型指定输出路径、文件上传或调试端点切换。
 
-回归命令为在 backend 目录设置 DSH_BROWSER_EXECUTABLE 后运行 `python -m pytest -q tests/test_browser_use.py`。未设置浏览器路径时跳过真实 Chromium 用例。真实用例自行启动环回测试站点，验证页面存储隔离、表单提交次数、截图引用、直接越界与重定向拦截、取消等待和排队、撤销与删除。
+## 与原版的差异
 
-内置 Preview 验收使用复刻版 PTC 会话与真实 DeepSeek。由模型导航、读取控件、跨轮填写测试码并点击一次，独立服务核对提交计数。等待中点停止后重新请求并拒绝，刷新检查历史，再重启服务并手动关闭新批准的连接，确认下一次请求重新审批。
+原版按 profile 或 preset 激活并在创建 Agent 时初始化 MCP。此处使用宿主环境配置，启动时只发现工具，首个请求审批通过后才连接。占用释放后，等待方可以主动发起新的审批。未开放远程附加、全部上游调试工具、浏览器 MCP 资源和服务端指令、Stagehand 自定义请求头。专用浏览器验证范围不包括真实第三方账号、多因素认证或跨域单点登录。
+
+## 复验
+
+在 backend 设置 DSH_BROWSER_EXECUTABLE 为支持 Stagehand 扩展的 Chromium 后运行 `python -m pytest -q tests/test_browser_use.py`。未设置时跳过真实浏览器测试。browser_fixture.cjs 用独立临时资料目录建立测试登录。stagehand_action.cjs 只替换测试中的模型 HTTP 响应，真实扩展在已有页面寻找并点击按钮，断言没有二次加载或重复提交。
+
+另用内置 Preview 通过真实 DeepSeek 依次驱动三个后端。DevTools 读取原会员页并在等待中断开，Stagehand 提取积分、观察控件并完成单次点击，再由 Playwright 在新会话直接读取原页回执。核对独立服务计数、浏览器存活、标签页数和测试登录状态。

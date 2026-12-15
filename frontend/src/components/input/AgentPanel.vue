@@ -14,7 +14,8 @@ const interaction = useInteractionStore()
 const parent = computed(() => session.header?.origin === 'subagent' && session.header.parentSession)
 const enabled = computed(() => interaction.teamModeOf(sid))
 const children = ref<Child[]>([])
-const browser = ref<{origins: string[]; active: boolean}>()
+type BrowserState = {cleanupFailed: boolean; origins: string[]; provider: string; attached: boolean; active: boolean; busy: boolean}
+const browser = ref<BrowserState>()
 const grants = ref<{id: string; path: string; control?: boolean; system?: boolean; session: string | null}[]>([])
 const tasks = ref<Task[]>([])
 const open = ref(false)
@@ -35,7 +36,7 @@ async function refresh() {
       request<{subagents: Child[]}>(base + '/subagents'),
       enabled.value ? request<{tasks: Task[]}>(base + '/team/tasks') : {tasks: []},
       request<{grants: typeof grants.value}>(base + '/desktop-grants'),
-      request<{origins: string[]; active: boolean}>(base + '/browser'),
+      request<BrowserState>(base + '/browser'),
     ])
     if (version === current) {
       browser.value = web
@@ -92,9 +93,9 @@ function update(task: Task, status: string) {
         </button>
       </div>
       <div v-if="browser?.origins.length" class="row">
-        <span style="overflow-wrap:anywhere">独立浏览器 · {{ browser.active ? '已授权' : '未连接' }} · {{ browser.origins.join('、') }}</span>
+        <span style="overflow-wrap:anywhere">{{ browser.attached ? '外部浏览器' : '独立浏览器' }} · {{ browser.provider }} · {{ browser.cleanupFailed ? '断开异常，请检查浏览器并重启服务' : browser.busy ? '占用中' : browser.active ? '已授权' : '未连接' }} · {{ browser.origins.join('、') }}</span>
         <button v-if="browser.active" :disabled="busy"
-          @click="run(() => request(base + '/browser', {method: 'DELETE'}))">关闭隔离浏览器</button>
+          @click="run(() => request(base + '/browser', {method: 'DELETE'}))">{{ browser.attached ? '断开外部浏览器' : '关闭隔离浏览器' }}</button>
       </div>
       <div v-for="grant in grants" :key="grant.id" class="row">
         <span style="overflow-wrap:anywhere">{{ grant.system ? '全局键鼠与粘贴' : grant.control ? '应用启动与控制' : '窗口观察' }} · {{ grant.session ? '本会话' : '所有会话' }} · {{ grant.path }}</span>
