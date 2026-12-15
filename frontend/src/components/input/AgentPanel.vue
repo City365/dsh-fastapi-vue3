@@ -14,7 +14,7 @@ const interaction = useInteractionStore()
 const parent = computed(() => session.header?.origin === 'subagent' && session.header.parentSession)
 const enabled = computed(() => interaction.teamModeOf(sid))
 const children = ref<Child[]>([])
-const grants = ref<{id: string; path: string; session: string | null}[]>([])
+const grants = ref<{id: string; path: string; control?: boolean; session: string | null}[]>([])
 const tasks = ref<Task[]>([])
 const open = ref(false)
 const busy = ref(false)
@@ -89,7 +89,7 @@ function update(task: Task, status: string) {
         </button>
       </div>
       <div v-for="grant in grants" :key="grant.id" class="row">
-        <span style="overflow-wrap:anywhere">窗口截图 · {{ grant.session ? '本会话' : '所有会话' }} · {{ grant.path }}</span>
+        <span style="overflow-wrap:anywhere">{{ grant.control ? '应用启动与控制' : '窗口观察' }} · {{ grant.session ? '本会话' : '所有会话' }} · {{ grant.path }}</span>
         <button :disabled="busy"
           @click="run(() => request(base + '/desktop-grants/' + grant.id, {method: 'DELETE'}))">撤销授权</button>
       </div>
