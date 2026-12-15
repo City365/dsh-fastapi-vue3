@@ -1,10 +1,11 @@
 // Private transport for one live agent. Only the host can choose origins and Chromium.
+const mcp = require('./browser-mcp.cjs')
 const life = require('./browser-context.cjs')
 const { createInterface } = require('node:readline')
 const devtools = life.provider === 'chrome-devtools-mcp'
 const native = life.provider === 'stagehand'
 const catalogOnly = process.argv[2] === '--catalog'
-let server, closing = false, stage
+let server, closing = false, stage, hello
 
 const exposed = new Set([
   'navigate', 'navigate_back', 'snapshot', 'click', 'type', 'fill_form', 'press_key',
@@ -18,6 +19,8 @@ if (devtools) {
     'take_snapshot', 'take_screenshot', 'click', 'hover', 'fill', 'fill_form', 'press_key',
     'type_text', 'drag', 'handle_dialog', 'resize_page', 'wait_for']) exposed.add(name)
 }
+
+for (const name of mcp.debugNames(devtools, life.external)) exposed.add(name)
 
 let serial = 0
 const responses = new Map()
@@ -57,7 +60,7 @@ async function initialize(endpoint) {
   if (devtools) {
     const { McpServer } = await import('chrome-devtools-mcp')
     server = await McpServer.from({ wsEndpoint: endpoint, usageStatistics: false, performanceCrux: false,
-      categoryInput: true, categoryNavigation: true, categoryEmulation: true, categoryDebugging: true })
+      categoryNetwork: true, categoryPerformance: true, categoryInput: true, categoryNavigation: true, categoryEmulation: true, categoryDebugging: true })
   } else {
     server = await require('@playwright/mcp').createConnection({
       snapshot: { mode: 'none' }, imageResponses: 'allow', outputDir: life.outputDir,
@@ -66,18 +69,24 @@ async function initialize(endpoint) {
     }, life.context)
   }
   await server.connect(transport)
-  await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {},
+  hello = await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {},
     clientInfo: { name: 'dsh-fastapi', version: '1' } })
   transport.onmessage({ jsonrpc: '2.0', method: 'notifications/initialized' })
   const catalog = (await rpc('tools/list', {})).tools.filter(t => exposed.has(t.name))
-  for (const t of catalog) {
-    for (const key of ['filename', 'filePath', 'initScript', 'isolatedContext'])
-      delete t.inputSchema.properties?.[key]
-  }
+  const instructions = hello.instructions?.trim()
+  if (instructions && Buffer.byteLength('### MCP server: ' + life.provider + '\n\n' + instructions) > 32768)
+    throw Error('MCP_INSTRUCTIONS_TOO_LARGE')
+  for (const t of catalog) mcp.restrict(t)
   return catalog
 }
 
 async function execute(name, args, catalog) {
+  if (!native && mcp.methods.has(name)) {
+    life.checkPages()
+    const value = await mcp.resource(name, args, hello.capabilities, rpc)
+    life.checkPages()
+    return value
+  }
   const tool = catalog.find(t => t.name === name)
   if (!tool || !args || typeof args !== 'object' ||
       Object.keys(args).some(k => !Object.hasOwn(tool.inputSchema.properties, k)) ||
@@ -85,7 +94,8 @@ async function execute(name, args, catalog) {
   if (name === 'browser_close')
     return { content: [{ type: 'text', text: 'Disconnecting browser.' }] }
   life.checkPages()
-  const result = native ? await stage.execute(name, args) : await rpc('tools/call', { name, arguments: args })
+  const result = native ? await stage.execute(name, args) : mcp.project(name,
+    await rpc('tools/call', { name, arguments: mcp.parameters(name, args) }), life.allowed)
   life.checkPages()
   if (result.error) return result
   return { content: result.content, isError: !!result.isError }
@@ -94,7 +104,8 @@ async function execute(name, args, catalog) {
 // Bind EOF before startup so a cancelled launch cannot accept a queued action.
 async function main() {
   if (catalogOnly) {
-    send(await initialize())
+    const tools = await initialize()
+    send({tools, instructions: hello?.instructions, resources: !!hello?.capabilities?.resources})
     await dispose()
     return
   }
@@ -104,8 +115,12 @@ async function main() {
   for await (const line of lines) {
     if (closing) break
     const { name, args } = JSON.parse(line)
+    const first = !catalog
     catalog ??= await initialize(await life.open())
-    if (!closing) send(await execute(name, args, catalog))
+    if (closing) break
+    const reply = await execute(name, args, catalog)
+    if (first && hello?.instructions) reply.instructions = hello.instructions
+    if (!closing) send(reply)
   }
 }
 main().catch(async () => {

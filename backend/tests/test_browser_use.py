@@ -71,6 +71,13 @@ def site():
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html")
             self.end_headers()
+            if self.path == "/diagnostics":
+                self.wfile.write(b"""<title>Debug</title><script>
+                    console.warn('QA-WARNING-162');
+                    console.error('Authorization: Bearer DO_NOT_COPY');
+                    fetch('/meta?trace=PRIVATE_QUERY');
+                    </script>""")
+                return
             if self.path == "/account":
                 title = "Signed in QA42" if "fixture=test-user" in self.headers.get("Cookie", "") else "Guest"
                 self.wfile.write(f"""<title>{title}</title><h1>{title}</h1>
@@ -251,6 +258,12 @@ async def test_attach_login_lease_release_and_reconnect(tmp_path, site, external
             assert "Signed in QA42" in str(value["content"])
 
         await attach(one)
+        if provider != "stagehand":
+            listing = host.registry.resolve("list_mcp_resources")
+            assert not host._filter_session_tools(two.session, [listing, tool])
+            assert not host.browser.prompt(two.session)
+            with pytest.raises(HarnessError, match="reserved"):
+                await listing.execute(dict(server=provider), two)
         with pytest.raises(HarnessError, match="reserved"):
             await tool.execute(args, two)
         assert not host.permissions.list_pending(two.session_id)

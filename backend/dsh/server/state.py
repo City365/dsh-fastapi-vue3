@@ -957,6 +957,8 @@ class AppState:
                 if isinstance(fn, dict):
                     name = fn.get("name")
             if isinstance(name, str):
+                if self.browser and name in self.browser.tool_names and not self.browser.visible(session):
+                    continue
                 allowed, _ = self._is_tool_allowed_by_preset(session, name)
                 if not allowed:
                     continue
@@ -987,8 +989,9 @@ class AppState:
 
     def _session_dynamic_prompt_sections(self, session: Session) -> list[str]:
         """Inject active permission policy, plan-mode status, and team collaboration guidance."""
+        browser_sections = self.browser.prompt(session) if self.browser else []
         if self.uses_windows_standard_context(session):
-            return []
+            return browser_sections
         if self._is_employee_directory(session):
             try:
                 access = self._employee_access(session)
@@ -996,7 +999,7 @@ class AppState:
             except (HarnessError, OSError, UnicodeError) as error:
                 return [f"个性员工目录不可用：{error}。工具权限已关闭。"]
             return [instructions, f"本次可读目录：{access.read_root}。可写目录：{access.write_root or '无'}。"]
-        sections: list[str] = []
+        sections: list[str] = browser_sections
         preset = self._session_preset(session)
         if preset is None or preset.includeRuntimeContext:
             perm_preset = self.permissions.get_preset(session.id, session=session)
