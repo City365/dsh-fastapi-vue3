@@ -66,11 +66,25 @@ export interface McpServerConfig {
   toolsCount?: number
   attempt?: number
   reconnect?: { maxAttempts: number }
+  oauth?: { credentialKey: string; clientId?: string; scope?: string }
+  account?: { authorized: boolean; pending?: string; canRevoke?: boolean; error?: string }
+  lastError?: string
+  sessionIds?: string[]
   toolLoading?: 'eager' | 'on-demand'
+}
+
+export function mcpOAuth(id: string, action: string, attempt?: string) {
+  return request<{ url?: string; error?: string }>('/mcp/servers/' + encodeURIComponent(id) + '/oauth/' + action,
+    { method: 'POST', body: { attempt } })
 }
 
 export function mcpConnectionLabel(s: McpServerConfig): string {
   if (s.enabled === false) return '已禁用'
+  if (s.status === 'waiting-credentials') return '等待凭据'
+  if (s.status === 'waiting-authorization') {
+    const reason: Record<string, string> = { expired: '授权已过期', scope: '授权范围不足', binding: '配置已变更', rejected: '令牌被拒绝' }
+    return reason[s.lastError ?? ''] ?? '等待授权'
+  }
   if (s.status === 'connected') return '已连接 · ' + (s.toolsCount ?? 0) + ' 个工具'
   if (s.status === 'reconnecting') return '等待重连 ' + s.attempt + '/' + s.reconnect?.maxAttempts
   if (s.status === 'connecting') return '连接中'

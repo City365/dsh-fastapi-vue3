@@ -6,6 +6,7 @@ import os
 import httpx
 
 from dsh.contracts import HarnessError
+from .oauth import Required
 
 LIMIT = 16 << 20
 VERSION = "2025-06-18"
@@ -22,6 +23,9 @@ def disconnected():
 class Wire:
     def __init__(self, config):
         self.cfg = config
+        self.account = config.account
+        self.reason = None
+        self.token = None
         self.proc = self.http = self.reader = None
         self.pending = {}
         self.posts = set()
@@ -68,7 +72,8 @@ class Wire:
     def fail(self):
         self.lost.set()
         for task in self.posts:
-            task.cancel()
+            if task is not asyncio.current_task():
+                task.cancel()
         for future in self.pending.values():
             if not future.done():
                 future.set_exception(disconnected())
@@ -76,6 +81,19 @@ class Wire:
     async def _receive(self, data):
         if not isinstance(data, dict):
             raise ValueError("invalid JSON-RPC frame")
+        if self.account or self.cfg.values:
+            def scrub(text):
+                for secret in sorted(set(self.cfg.values.values()), key=len, reverse=True):
+                    text = text.replace(secret, "[redacted]")
+                return self.account.clean(text) if self.account else text
+
+            def clean(value):
+                if isinstance(value, dict):
+                    return {scrub(k): clean(v) for k, v in value.items()}
+                if isinstance(value, list):
+                    return [clean(v) for v in value]
+                return scrub(value) if isinstance(value, str) else value
+            data = clean(data)
         method = data.get("method")
         rid = data.get("id")
         if method == "notifications/tools/list_changed":
@@ -91,12 +109,13 @@ class Wire:
     async def _events(self):
         # GET is optional. A server may implement only POST streams.
         try:
-            async with self.http.stream("GET", self.cfg.url, headers=self.headers()) as response:
+            async with self.http.stream("GET", self.cfg.url, headers=await self.request_headers()) as response:
+                self.check_auth(response)
                 if response.status_code == 404 and self.session:
                     self.fail()
                 elif response.status_code == 200 and response.headers.get("content-type", "").startswith("text/event-stream"):
                     await self._sse(response, None)
-        except (httpx.HTTPError, ValueError, RuntimeError):
+        except (httpx.HTTPError, ValueError, RuntimeError, HarnessError):
             return
 
     async def _sse(self, response, expected):
@@ -117,8 +136,35 @@ class Wire:
         if expected is not None:
             raise EOFError
 
+    async def request_headers(self):
+        if self.account:
+            try:
+                self.token = await self.account.access()
+            except Required as e:
+                self.reason = e.reason
+                self.fail()
+                raise
+            except Exception:
+                self.fail()
+                raise disconnected() from None
+        return self.headers()
+
+    def check_auth(self, response):
+        if self.account and response.status_code in (401, 403):
+            scope = "insufficient_scope" in response.headers.get("www-authenticate", "").lower()
+            if response.status_code == 403 and not scope:
+                raise HarnessError("MCP forbidden", "MCP_FORBIDDEN")
+            try:
+                self.account.reject(response.request.headers["Authorization"][7:], "scope" if scope else "rejected")
+            except Required as exc:
+                self.reason = exc.reason
+                self.fail()
+                raise
+
     def headers(self):
         headers = {"MCP-Protocol-Version": self.version}
+        if self.token:
+            headers["Authorization"] = "Bearer " + self.token
         if self.session:
             headers["Mcp-Session-Id"] = self.session
         return headers
@@ -130,7 +176,11 @@ class Wire:
             self.proc.stdin.write(json.dumps(data, allow_nan=False).encode() + b"\n")
             await self.proc.stdin.drain()
             return
-        async with self.http.stream("POST", self.cfg.url, json=data, headers=self.headers()) as response:
+        headers = await self.request_headers()
+        if self.lost.is_set():
+            raise disconnected()
+        async with self.http.stream("POST", self.cfg.url, json=data, headers=headers) as response:
+            self.check_auth(response)
             if response.status_code == 404 and self.session:
                 self.session = None
                 raise Refused()

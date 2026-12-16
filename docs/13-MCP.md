@@ -16,3 +16,35 @@
 - reconnect 默认从 500 毫秒开始指数退避，上限 30 秒，最多 10 次。耗尽后移除桥接工具。关闭自动重连时断线后保留工具但调用失败，可手动测试恢复。
 - 带有效会话标识的 HTTP 请求收到 404 表示服务拒绝旧会话，仅在首次替换成功后重试一次。普通断流、超时和其他不明确的错误不自动重放。先查询实际结果再决定是否手动重试。取消调用会尝试通知服务，不能撤销远端已完成的操作。
 - 回归见 backend/tests/test_mcp_live.py。测试服务 mcp_fixture.py 仅在临时目录记录代次与调用，并可模拟写入后断线。
+
+## OAuth 账号
+
+对照本机 DSH 0.2.3-alpha.3 的 mcp-client、mcp-manager 和 mcp-account。每个普通 HTTP 连接器有一个账号。多个账号使用不同的连接器 ID、服务名、credentialKey 和会话范围，可以指向同一资源服务器。
+
+在插件页启用「连接器」，添加 HTTP 连接器时勾选「使用 OAuth 授权」，选择允许的会话。公开客户端可以填写 client ID，留空时显式授权会尝试动态注册。保存后点击「连接账号」和「打开授权页面」，确认目标服务商及授权范围。服务商需要允许当前宿主源地址下的 `/mcp/oauth/callback` 回调。使用宿主提供的页面，授权和回调使用同一个源。HTTP 明文仅允许本机回环地址。
+
+通过管理 API 配置时，可按以下格式提交。先替换 URL、会话 ID 和凭据键。sessionIds 省略时沿用普通 MCP 的共享规则，空数组对全部会话关闭。多账号请显式配置互不重叠的范围。
+
+```json
+{
+  "id": "reports-east",
+  "name": "reports-east",
+  "transport": "streamable-http",
+  "url": "https://reports.example.org/mcp",
+  "sessionIds": ["replace-with-session-id"],
+  "oauth": {
+    "credentialKey": "mcp-client/reports-east",
+    "scope": "read",
+    "requestTimeoutMs": 10000,
+    "authorizationTimeoutMs": 600000
+  }
+}
+```
+
+- OAuth 和手工 Authorization、Cookie 或 Proxy-Authorization 请求头不可并用。只在显式授权时发现元数据、注册和打开页面。启动、探测和调用只使用已保存授权，过期时按账号串行刷新。更换资源 URL、客户端 ID、配置的 scope 或连接器 ID 需要重新授权。
+- OAuth 记录按键分文件原子更新，位于实例的 `.mcp-accounts`。Windows 使用当前用户的 DPAPI，其他平台使用受限权限文件，内容未加密。请保护整个实例目录。一个实例目录只供一个宿主进程使用。会话隔离控制 MCP 工具、资源和指令的访问，不能防止拥有本机同一用户权限的进程访问凭据。
+- 重新授权完成前保留原账号。取消或交换失败不会替换已有令牌。退出登录按原版语义删除本地授权并保留客户端注册。卸载会清除本地记录。
+- 「撤销授权」是额外提供的选项，服务商声明撤销端点时显示。先清除本地授权，再请求撤销刷新令牌和访问令牌。请求失败时页面提示远端撤销未确认。需要时到服务商后台核对。服务商可能按账号或整个授权范围处理撤销。
+- 若使用已有凭据，在管理 API 指定 `expandTemplates: true`，可在 command、args、cwd、env 值、url、headers 值中引用 `${credential:REF}`。仅向可信服务提供所需的引用。配置保持模板原文，缺失值时等待凭据，管理凭据变更后只重启引用值已变化的连接。手填明文的静态字段仍保存在原配置中。
+
+回归见 `backend/tests/test_mcp_oauth.py`。测试服务 `oauth_fixture.py` 用于受控的 PKCE、令牌轮换、拒绝授权与撤销场景，不配置生产账号。

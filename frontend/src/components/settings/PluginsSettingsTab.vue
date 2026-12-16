@@ -25,6 +25,7 @@ import {
   type McpTransport,
   type SkillRecord,
 } from '@/api/phase6'
+import McpAccount from '@/components/McpAccount.vue'
 import { useMcpStatus } from '@/utils/useMcpStatus'
 import Icon from '@/components/common/Icon.vue'
 
@@ -473,6 +474,7 @@ onBeforeUnmount(() => {
                 </button>
               </div>
             </div>
+            <McpAccount v-if="srv.oauth" :server="srv" />
             <div class="mcp-row__ep">
               {{ srv.transport === 'http' ? srv.url : `${srv.command ?? ''} ${(srv.args ?? []).join(' ')}` }}
             </div>

@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from . import oauth, templates
 from .connection import Connection
 from .wire import disconnected
 from dsh.tools.browser_mcp import RESOURCE_METHODS, ResourceTool, bounded, without_blobs
@@ -97,6 +98,11 @@ class McpServerConfig:
     env: dict[str, str] = field(default_factory=dict)
     headers: dict[str, str] = field(default_factory=dict)
     cwd: str | None = None
+    expandTemplates: bool = False
+    runtime: Any = field(default=None, repr=False)
+    values: dict = field(default_factory=dict, repr=False)
+    oauth: dict | None = None
+    account: Any = field(default=None, repr=False)
     reconnect: dict = field(default_factory=dict)
     attempt: int = 0
     startupTimeoutMs: int = 15000
@@ -115,6 +121,9 @@ class McpServerConfig:
     def to_dict(self, *, private=False) -> dict[str, Any]:
         return {
             "id": self.id,
+            "oauth": self.oauth,
+            "expandTemplates": self.expandTemplates,
+            **({"account": self.account.view()} if self.account and not private else {}),
             "attempt": self.attempt, "toolsCount": len(self.tools), "cwd": self.cwd,
             "reconnect": self.reconnect, "sessionIds": self.sessionIds,
             "toolLoading": self.toolLoading,
@@ -161,8 +170,12 @@ class McpServerConfig:
                     )
                 )
         options, reconnect = parse_options(raw)
-        return cls(
+        if type(raw.get("expandTemplates", False)) is not bool:
+            raise HarnessError("Invalid expandTemplates", "INVALID_REQUEST")
+        cfg = cls(
+            expandTemplates=raw.get("expandTemplates", False),
             id=server_id, **options, reconnect=reconnect,
+            oauth=oauth.options(raw.get("oauth"), transport, raw.get("url"), options["headers"]),
             name=name,
             transport=transport,  # type: ignore[arg-type]
             command=str(raw["command"]).strip() if isinstance(raw.get("command"), str) and raw["command"].strip() else None,
@@ -175,6 +188,9 @@ class McpServerConfig:
             tools=tools,
             updatedAt=int(raw.get("updatedAt") or int(time.time() * 1000)),
         )
+        if cfg.expandTemplates:
+            templates.expand(cfg, lambda _: None)
+        return cfg
 
 
 class McpBridgedTool(ToolDefinition):
@@ -191,6 +207,7 @@ class McpBridgedTool(ToolDefinition):
     ) -> None:
         self._manager = manager
         self._config = manager._servers.get(server_id)
+        self._identity = self._config.account.identity if self._config and self._config.account else None
         self._server_id = server_id
         self._server_name = server_name
         self._raw_name = tool_info.name
@@ -206,6 +223,8 @@ class McpBridgedTool(ToolDefinition):
     async def execute(self, args: Any, exec_ctx: ToolRunContext) -> dict[str, Any]:
         if self._config:
             self._manager.authorize(self._config, exec_ctx, self._raw_name)
+            if self._identity and self._config.account.identity is not self._identity:
+                raise HarnessError("MCP account changed", "MCP_ACCESS_DENIED")
         payload = args if isinstance(args, dict) else {}
         raw_result = await self._manager.call_tool(
             self._server_id,
@@ -269,11 +288,19 @@ class McpManager:
         self.retiring = {}
         self.loaded = {}
         self.shared = []
+        self.unsubscribe = None
+        self.updates = set()
         self._load()
 
     def set_attachment_store(self, attachment_store: Any | None) -> None:
         """Attach an :class:`AttachmentStore` for persisting MCP image results."""
         self._attachment_store = attachment_store
+
+    def _account(self, cfg):
+        if cfg.oauth:
+            oauth.check(not any(c.id != cfg.id and c.oauth and c.oauth["credentialKey"] == cfg.oauth["credentialKey"]
+                                for c in self.list_servers()))
+            cfg.account = oauth.Account(self._home, cfg)
 
     def _load(self) -> None:
         if not self._path.is_file():
@@ -289,6 +316,7 @@ class McpManager:
                         cfg = McpServerConfig.from_dict({**entry, "tools": []})
                         cfg.status, cfg.lastError = "disconnected", None
                         if cfg.id not in self._servers and not any(other.name == cfg.name for other in self._servers.values()):
+                            self._account(cfg)
                             self._servers[cfg.id] = cfg
                     except (HarnessError, ValueError, TypeError):
                         continue
@@ -330,6 +358,11 @@ class McpManager:
                 cfg.headers = {}
             if "env" not in explicit:
                 cfg.env = {}
+        self._account(cfg)
+        if previous and previous.account:
+            previous.account.close()
+            if not cfg.oauth or previous.oauth["credentialKey"] != cfg.oauth["credentialKey"]:
+                previous.account.records.path.unlink(missing_ok=True)
         self._retire(cfg.id)
         self.unregister_server_tools(cfg.id)
         self._servers[cfg.id] = cfg
@@ -338,6 +371,10 @@ class McpManager:
         return cfg
 
     def delete_server(self, server_id: str) -> bool:
+        cfg = self._servers.get(server_id)
+        if cfg and cfg.account:
+            cfg.account.close()
+            cfg.account.records.path.unlink(missing_ok=True)
         self._retire(server_id)
         self.unregister_server_tools(server_id)
         removed = self._servers.pop(server_id, None) is not None
@@ -363,25 +400,74 @@ class McpManager:
             await asyncio.shield(self.retiring[sid])
 
     def close(self):
+        if self.unsubscribe:
+            self.unsubscribe()
+            self.unsubscribe = None
+        for task in self.updates:
+            task.cancel()
+        for cfg in self.list_servers():
+            if cfg.account:
+                cfg.account.close()
         for sid in list(self.links):
             self._retire(sid)
 
     async def close_all(self):
         self.close()
-        await asyncio.gather(*self.retiring.values(), return_exceptions=True)
+        await asyncio.gather(*self.updates, *self.retiring.values(), return_exceptions=True)
         self.retiring.clear()
 
     async def start(self):
         await asyncio.gather(*(self.connect(c.id) for c in self.list_servers() if c.enabled),
                              return_exceptions=True)
 
+    def _changed(self, ref):
+        if not self.unsubscribe:
+            return
+        for cfg in self.list_servers():
+            if cfg.enabled and ref in cfg.values and cfg.values[ref] != self.host.credentials.get(ref):
+                self._retire(cfg.id)
+                self._exhausted(cfg)
+                cfg.status = "disconnected"
+                task = asyncio.create_task(self._update(cfg))
+                self.updates.add(task)
+                task.add_done_callback(self.updates.discard)
+
+    async def _update(self, cfg):
+        if self._servers.get(cfg.id) is cfg and not (cfg.account and cfg.account.busy):
+            await self.connect(cfg.id)
+
+    def _prepare(self, cfg):
+        if self.host and not self.unsubscribe:
+            loop = asyncio.get_running_loop()
+            self.unsubscribe = self.host.credentials.subscribe(
+                lambda ref: loop.call_soon_threadsafe(self._changed, ref))
+        runtime = templates.expand(cfg, self.host.credentials.get if self.host else lambda _: None)
+        if cfg.account and cfg.account.url != runtime.url:
+            cfg.account.close()
+            runtime.account = cfg.account = oauth.Account(self._home, runtime)
+        cfg.runtime, cfg.values = runtime, runtime.values
+        if not all(cfg.values.values()):
+            cfg.status, cfg.lastError = "waiting-credentials", "MCP_CREDENTIAL_NOT_FOUND"
+            return False
+        if cfg.oauth:
+            try:
+                oauth.safe(runtime.url)
+            except HarnessError:
+                cfg.status, cfg.lastError = "waiting-credentials", "MCP_OAUTH_INVALID"
+                return False
+        return True
+
     async def connect(self, sid):
         cfg = self.get_server(sid)
+        if cfg.account and (cfg.account.busy or cfg.account.closed):
+            raise disconnected()
         if not cfg.enabled:
             await self.drain(sid)
             return
         link = self.links.get(sid)
         if not link or link.task.done():
+            if cfg.expandTemplates and not self._prepare(cfg):
+                return
             prior = self.retiring.get(sid)
             cfg.attempt = 0
             link = self.links[sid] = Connection(cfg, self._publish, self._exhausted)
@@ -452,6 +538,8 @@ class McpManager:
 
     def visible(self, cfg, session):
         if not cfg.enabled or not session or self._servers.get(cfg.id) is not cfg:
+            return False
+        if (cfg.account or cfg.expandTemplates) and cfg.status != "connected":
             return False
         if cfg.sessionIds is not None and session.id not in cfg.sessionIds:
             return False

@@ -36,7 +36,7 @@ class Connection:
                 await asyncio.shield(prior)
             while not self.stopped:
                 cfg.status = "connecting"
-                wire = self.wire = Wire(cfg)
+                wire = self.wire = Wire(cfg.runtime or cfg)
                 opened = None
                 try:
                     async with asyncio.timeout(cfg.startupTimeoutMs / 1000):
@@ -58,7 +58,12 @@ class Connection:
                     self.wire = None
                     if opened is not None and (time.monotonic() - opened) * 1000 >= policy["maxDelayMs"]:
                         cfg.attempt = 0
-                    if not self.stopped:
+                    if not self.stopped and wire.reason:
+                        cfg.status, cfg.lastError = "waiting-authorization", wire.reason
+                        self.exhausted(cfg)
+                        self.ready.set()
+                        self.next_ready.set()
+                    elif not self.stopped:
                         cfg.status = "disconnected"
                         cfg.lastError = cfg.lastError or "MCP_SERVER_UNAVAILABLE"
                         if opened is None:
@@ -71,7 +76,7 @@ class Connection:
                     except asyncio.CancelledError:
                         await cleanup
                         raise
-                if self.stopped or not policy["enabled"]:
+                if wire.reason or self.stopped or not policy["enabled"]:
                     break
                 if cfg.attempt >= policy["maxAttempts"]:
                     cfg.status = "error"

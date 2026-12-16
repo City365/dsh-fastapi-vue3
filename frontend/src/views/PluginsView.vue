@@ -17,6 +17,7 @@ import {
   type McpTransport,
   type SkillRecord,
 } from '@/api/phase6'
+import McpAccount from '@/components/McpAccount.vue'
 import { useMcpStatus } from '@/utils/useMcpStatus'
 import type { ContextOverviewRange, ContextPluginConfig } from '@/api/contextInsights'
 import ContextIcon from '@/components/context/ContextIcon.vue'
@@ -189,6 +190,10 @@ const draftTransport = ref<McpTransport>('stdio')
 const draftCommand = ref('')
 const draftArgs = ref('')
 const draftUrl = ref('')
+const oauthEnabled = ref(false)
+const oauthClient = ref('')
+const oauthScope = ref('')
+const accountSession = ref('')
 const savingInstall = ref(false)
 const installError = ref<string | null>(null)
 
@@ -339,6 +344,9 @@ function openInstallModal(mode: 'package' | 'mcp' = 'package'): void {
   draftCommand.value = ''
   draftArgs.value = ''
   draftUrl.value = ''
+  oauthEnabled.value = false
+  oauthClient.value = oauthScope.value = ''
+  accountSession.value = sessionStore.sessionId ?? ''
   installError.value = null
   installModalOpen.value = true
 }
@@ -412,6 +420,15 @@ async function submitInstall(): Promise<void> {
       return
     }
     config.url = url
+    if (oauthEnabled.value) {
+      if (!accountSession.value) {
+        installError.value = '请选择账号可用的会话。'
+        return
+      }
+      config.sessionIds = [accountSession.value]
+      config.oauth = { credentialKey: 'mcp-client/' + crypto.randomUUID(),
+        clientId: oauthClient.value.trim() || undefined, scope: oauthScope.value.trim() || undefined }
+    }
   }
 
   savingInstall.value = true
@@ -1232,6 +1249,7 @@ onBeforeUnmount(() => {
                   <span class="pm-row-desc pm-mono">
                     {{ srv.transport === 'stdio' ? `${srv.command ?? ''} ${(srv.args ?? []).join(' ')}` : srv.url }}
                   </span>
+                  <McpAccount v-if="srv.oauth" :server="srv" />
                   <span v-if="testResults[srv.id] && testResults[srv.id]?.ok === (srv.status === 'connected')" class="pm-test-msg" :class="{ 'is-err': !testResults[srv.id]?.ok }">
                     {{
                       testResults[srv.id]?.ok
@@ -1367,6 +1385,17 @@ onBeforeUnmount(() => {
               <span class="pm-cfg-label">服务 URL</span>
               <input v-model="draftUrl" type="url" class="pm-cfg-input pm-mono" placeholder="http://127.0.0.1:8080/mcp" />
             </label>
+            <template v-if="draftTransport === 'http'">
+              <label><input v-model="oauthEnabled" type="checkbox" /> 使用 OAuth 授权</label>
+              <template v-if="oauthEnabled">
+                <input v-model="oauthClient" class="pm-cfg-input" placeholder="公开客户端 ID（留空动态注册）" />
+                <input v-model="oauthScope" class="pm-cfg-input" placeholder="授权范围（可选）" />
+                <select v-model="accountSession" class="pm-cfg-input" aria-label="账号可用的会话">
+                  <option value="" disabled>选择账号可用的会话</option>
+                  <option v-for="item in sessionStore.sessions" :key="item.id" :value="item.id">{{ item.title || item.id }}</option>
+                </select>
+              </template>
+            </template>
           </template>
 
           <p v-if="installError" class="pm-err" role="alert">{{ installError }}</p>

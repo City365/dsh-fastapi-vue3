@@ -34,6 +34,7 @@ from .routes_chat import router as chat_router
 from .routes_context import router as context_router
 from .routes_plugins import router as plugins_router
 from .routes_phase4 import router as phase4_router
+from .mcp_oauth import router as mcp_oauth_router
 from .routes_phase7 import router as phase7_router
 from .routes_sessions import router as sessions_router
 from .routes_settings import router as settings_router
@@ -294,6 +295,7 @@ def create_app(state: AppState, *, auth_token: str | None = None) -> FastAPI:
     app.include_router(build_auth_router(auth))
     app.include_router(context_router)
     app.include_router(plugins_router)
+    app.include_router(mcp_oauth_router)
     app.include_router(phase7_router)
     app.include_router(phase4_router)
     app.include_router(sessions_router)
