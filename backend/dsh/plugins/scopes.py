@@ -19,7 +19,10 @@ class Plane:
         self.state = state
         self.preset = preset
         base = state.windows_standard_tools if preset == "standard" else None
-        self.registry = PresetTools(base or state.registry) if preset else state.registry
+        if preset and not any(p.id == preset and p.builtin for p in state.presets.list()):
+            self.registry = ToolRegistry()
+        else:
+            self.registry = PresetTools(base or state.registry) if preset else state.registry
         self.services = {}
         self.skills = {}
 

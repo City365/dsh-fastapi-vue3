@@ -1080,6 +1080,11 @@ onBeforeUnmount(() => {
                       <template v-if="ext.provides?.length"> · 提供 {{ ext.provides.join('、') }}</template>
                       <template v-if="ext.requires?.length"> · 依赖 {{ ext.requires.join('、') }}</template>
                     </span>
+                    <details v-if="ext.composition?.length">
+                      <summary>预设组合（{{ ext.composition.length }} 项）</summary>
+                      <div v-for="path in ext.composition" :key="path" class="pm-mono">{{ path }}</div>
+                      <small>配置时以完整路径为键，填写这一项的完整配置。</small>
+                    </details>
                     <span class="pm-row-desc">{{ ext.description || ext.directory }}</span>
                     <span v-if="ext.loadError" role="alert" class="pm-err">{{ ext.loadError }}</span>
                     <template v-if="editing === ext.id">
@@ -1384,7 +1389,7 @@ onBeforeUnmount(() => {
           </div>
 
           <template v-if="installMode === 'package'">
-            <p class="pm-modal-hint">只安装可信插件。Python 入口在宿主内运行，兼容的 Cordis 入口由独立 Node 进程运行。</p>
+            <p class="pm-modal-hint">只安装可信插件。自定义预设包请选择全局，预设范围由包内清单指定。Python 入口在宿主内运行，兼容的 Cordis 入口由独立 Node 进程运行。</p>
             <label class="pm-cfg-field">
               <span class="pm-cfg-label">本地目录路径</span>
               <input

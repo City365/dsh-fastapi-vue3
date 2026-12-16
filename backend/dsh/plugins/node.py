@@ -65,6 +65,21 @@ def bundle(src, dest, package):
     return True
 
 
+def compile_preset(src, dest):
+    node = shutil.which("node")
+    if not node:
+        raise ValueError("缺少 Node 运行环境。")
+    result = subprocess.run([node, str(FRONT / "scripts/compile-preset.mjs"), str(src), str(dest / ENTRY)],
+                            env=environment(), timeout=25, capture_output=True, creationflags=FLAGS)
+    if result.returncode:
+        error = result.stderr.decode(errors="replace").splitlines()
+        reason = next((s for s in error if s.startswith("Error:")), "请检查组合清单、路径及本地依赖")
+        raise ValueError("预设组合加载失败：" + reason[:300])
+    info = json.loads(result.stdout)
+    (dest / "preset.json").write_bytes(result.stdout)
+    return info
+
+
 class Worker:
     def __init__(self, directory, config, plane):
         self.plane = plane
@@ -95,8 +110,10 @@ class Worker:
         self.disposers = []
         self.monitor = None
         try:
+            descriptor = directory / "preset.json"
+            self.composition = json.loads(descriptor.read_bytes()) if descriptor.is_file() else None
             available = {k: v.services[k] for k, v in self.dependencies.items()}
-            info = self.request(dict(op="start", config=config, available=available), 6)
+            info = self.request(dict(op="start", config=config, available=available, composition=bool(self.composition)), 6)
             self.dependencies = {key: self.dependencies[key] for key in info["dependencies"]}
             self.services = info["services"]
             self.skills = {v["name"]: str(v.get("description", ""))[:500] for v in info["skills"]}
@@ -110,16 +127,16 @@ class Worker:
             self.close()
             raise
 
-    def request(self, message, timeout):
+    def request(self, message, timeout, *, caller=None):
         # RPC only travels to already active providers. A single writer owns each pipe.
         if not self.io_lock.acquire(timeout=timeout):
             raise HarnessError("服务忙。", "PLUGIN_BUSY")
         try:
-            return self._exchange(message, timeout)
+            return self._exchange(message, timeout, caller)
         finally:
             self.io_lock.release()
 
-    def _exchange(self, message, timeout):
+    def _exchange(self, message, timeout, caller=None):
         if self.closed:
             raise HarnessError("插件已停止。", "PLUGIN_CLOSED")
         timer = threading.Timer(timeout, self.proc.kill)
@@ -138,9 +155,18 @@ class Worker:
                 rpc = reply["rpc"]
                 message = dict(op="response", id=rpc["id"])
                 try:
-                    provider = self.dependencies[rpc["service"]]
-                    message["value"] = provider.request(dict(op="service", service=rpc["service"],
-                                                             method=rpc["method"], args=rpc["args"]), min(timeout, 5))
+                    if "callback" in rpc:
+                        if caller is None:
+                            raise KeyError("No active caller")
+                        # The outer request already owns the caller pipe.
+                        message["value"] = caller._exchange(
+                            dict(op="callback", callback=rpc["callback"], args=rpc["args"]), min(timeout, 5))
+                    else:
+                        provider = self.dependencies[rpc["service"]]
+                        message["value"] = provider.request(
+                            dict(op="service", service=rpc["service"], method=rpc["method"],
+                                 args=rpc["args"], callbacks=rpc.get("callbacks", [])),
+                            min(timeout, 5), caller=self)
                 except (KeyError, HarnessError) as exc:
                     message["error"] = str(exc)[:500]
             if "error" in reply:
@@ -156,6 +182,11 @@ class Worker:
     def check(self, registry, previous=None):
         if self.closed or self.proc.poll() is not None:
             raise ValueError("插件进程已退出。")
+        if self.composition:
+            if self.composition["id"] != self.plane.preset:
+                raise ValueError("预设标识与安装范围不一致。")
+            if not previous and any(p.id == self.plane.preset for p in self.plane.state.presets.list()):
+                raise ValueError("预设标识已被使用。")
         self.plane.check(self, previous)
         existing = previous.tools if previous else []
         names = set()
@@ -168,6 +199,14 @@ class Worker:
     def mount(self, scope, state):
         self.check(self.plane.registry)
         scope.effect(self.close)
+        if self.composition:
+            from dsh.preset import AgentPreset
+
+            item = self.composition
+            preset = AgentPreset(id=item["id"], name=item["name"], description=item["description"],
+                                 systemPrompt="", builtin=False, allowMcpTools=False, allowSkills=False,
+                                 allowedTools=tuple(tool.name for tool in self.tools))
+            self.disposers.append(state.presets.register(preset))
         self.plane.publish(self)
         for tool in self.tools:
             self.disposers.append(self.plane.registry.register(tool))

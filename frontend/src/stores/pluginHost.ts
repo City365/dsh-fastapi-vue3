@@ -35,6 +35,7 @@ export interface InstalledPluginRecord {
   agentPreset?: string
   requires?: string[]
   provides?: string[]
+  composition?: string[]
   connectorId?: string
   runtime?: string
   runtimeStatus?: string

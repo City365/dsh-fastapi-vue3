@@ -199,6 +199,8 @@ class PluginRecord:
             "directory": str(self.directory) if self.directory else None,
             "loadError": self.loadError,
             "metadataOnly": self.metadata_only,
+            "composition": ((self.module.worker.composition or {}).get("paths", [])
+                            if self.scope and isinstance(self.module, node.Adapter) else []),
             "requires": (list(self.module.worker.dependencies) if self.scope and isinstance(self.module, node.Adapter)
                          else list(self.waitingFor)),
             "provides": list(self.module.worker.services) if self.scope and isinstance(self.module, node.Adapter) else [],
@@ -636,7 +638,10 @@ class PluginRegistry:
     def prompt_sections(self, session=None):
         self._reap()
         result = []
+        selected = self._state._session_preset(session) if session else None
         for rec in self._records.values():
+            if selected and not selected.builtin and not rec.manifest.agentPreset:
+                continue
             if rec.scope and isinstance(rec.module, node.Adapter):
                 if not rec.manifest.agentPreset or rec.module.plane.accepts(session):
                     result.extend(rec.module.worker.sections)
@@ -857,7 +862,8 @@ class PluginRegistry:
 
     async def install(self, source_path, config, preset=""):
         if preset:
-            self._state.presets.get(preset)
+            if not self._state.presets.get(preset).builtin:
+                raise ValueError("自定义预设请通过组合包管理。")
             if not re.fullmatch(r"[a-zA-Z0-9_-]+", preset):
                 raise ValueError("无效的预设 ID。")
         raw_input = source_path.strip()
@@ -892,6 +898,8 @@ class PluginRegistry:
                 manifest = await asyncio.to_thread(convert_official_dsh_plugin, src, stage)
                 staged = stage / manifest.id
                 if preset:
+                    if manifest.agentPreset:
+                        raise ValueError("组合包已声明独立预设，请选择全局安装。")
                     if manifest.backendEntry != node.ENTRY:
                         raise ValueError("缺少可运行的 Cordis 入口。")
                     manifest.agentPreset = preset
@@ -978,6 +986,13 @@ def convert_official_dsh_plugin(source_dir: Path, plugins_root: Path) -> PluginM
     dest = plugins_root / plugin_id
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.mkdir(parents=True, exist_ok=False)
+    if isinstance(pkg.get("dsh"), dict) and pkg["dsh"].get("bundle"):
+        info = node.compile_preset(source_dir, dest)
+        manifest = PluginManifest(id=plugin_id, name=display_name, version=version, author=author,
+                                  description=info["description"], origin="converted", backendEntry=node.ENTRY,
+                                  agentPreset=info["id"])
+        (dest / MANIFEST_FILENAME).write_text(json.dumps(manifest.to_dict()), encoding="utf8")
+        return manifest
     if node.bundle(source_dir, dest, pkg):
         manifest = PluginManifest(id=plugin_id, name=display_name, version=version, author=author,
                                   description=description, origin="converted", backendEntry=node.ENTRY)

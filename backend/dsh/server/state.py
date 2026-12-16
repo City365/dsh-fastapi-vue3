@@ -796,7 +796,9 @@ class AppState:
         try:
             return self.presets.get(preset_id.strip())
         except HarnessError:
-            return None
+            # An unloaded preset must not silently reopen the unrestricted host tool set.
+            return AgentPreset(id=preset_id, name=preset_id, description="", systemPrompt="",
+                               builtin=False, allowedTools=(), allowMcpTools=False, allowSkills=False)
 
     def record_web_listener(self, server: tuple[str, int] | None, scheme: str) -> None:
         """Publish the live address of the mounted Web GUI to the Standard context."""

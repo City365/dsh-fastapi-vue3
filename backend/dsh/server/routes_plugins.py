@@ -48,7 +48,7 @@ async def list_plugins(request: Request) -> dict[str, Any]:
     return {
         "plugins": reg.list(),
         "pluginsDir": str(reg.plugins_dir),
-        "agentPresets": [p["id"] for p in request.app.state.dsh.presets.to_catalog_agents()],
+        "agentPresets": [p["id"] for p in request.app.state.dsh.presets.to_catalog_agents() if p["builtin"]],
     }
 
 

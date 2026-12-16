@@ -41,7 +41,8 @@
     "jsdom": "^29.1.1",
     "typescript": "^5.8.3",
     "vite": "^7.0.0",
-    "vue-tsc": "^3.0.1"
+    "vue-tsc": "^3.0.1",
+    "yaml": "2.9.1"
   },
   "optionalDependencies": {
     "@browserbasehq/stagehand": "4.4.0",

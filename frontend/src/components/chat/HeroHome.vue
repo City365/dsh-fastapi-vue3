@@ -193,7 +193,7 @@ onMounted(() => {
       if (rows.length > 0) {
         presets.value = rows
         if (!rows.some((r) => r.id === activePresetId.value)) {
-          activePresetId.value = rows[0]!.id
+          choosePreset(rows[0]!.id)
         }
       }
     })
