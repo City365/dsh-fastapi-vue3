@@ -64,6 +64,18 @@ export interface McpServerConfig {
   description?: string
   status?: string
   toolsCount?: number
+  attempt?: number
+  reconnect?: { maxAttempts: number }
+  toolLoading?: 'eager' | 'on-demand'
+}
+
+export function mcpConnectionLabel(s: McpServerConfig): string {
+  if (s.enabled === false) return '已禁用'
+  if (s.status === 'connected') return '已连接 · ' + (s.toolsCount ?? 0) + ' 个工具'
+  if (s.status === 'reconnecting') return '等待重连 ' + s.attempt + '/' + s.reconnect?.maxAttempts
+  if (s.status === 'connecting') return '连接中'
+  if (s.status === 'error') return '重连已停止'
+  return '未连接'
 }
 
 export interface McpToolSummary {

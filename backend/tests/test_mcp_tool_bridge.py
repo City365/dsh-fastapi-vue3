@@ -175,4 +175,5 @@ async def test_mcp_stdio_bridge_discovers_registers_calls_and_unregisters(tmp_pa
     state.mcp.unregister_server_tools(cfg.id)
     state.mcp.delete_server(cfg.id)
     assert state.registry.resolve(add_pub) is None
+    await state.close_async()
     assert state.registry.resolve(boom_pub) is None

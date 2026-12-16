@@ -9,7 +9,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from dsh.contracts import HarnessError
-from dsh.tools.browser_mcp import RESOURCE_METHODS, ResourceTool, attributed
+from dsh.tools.browser_mcp import attributed
 from dsh.mcp.client import McpBridgedTool, McpToolInfo, public_tool_name
 
 PROVIDERS = {"playwright-mcp", "chrome-devtools-mcp", "stagehand"}
@@ -137,8 +137,8 @@ class BrowserProvider:
         attributed(self.name, catalog.get("instructions"))
         tools = [BrowserTool(self, McpToolInfo(name=t["name"], description=t.get("description"),
                                               inputSchema=t["inputSchema"])) for t in catalog["tools"]]
-        if tools and self.name != "stagehand":
-            tools.extend(ResourceTool(self, name) for name in RESOURCE_METHODS)
+        if any(cfg.name == self.name for cfg in self.host.mcp.list_servers()):
+            raise ValueError("Browser provider conflicts with an ordinary MCP server")
         if not tools or any(self.host.registry.resolve(t.name) for t in tools):
             raise ValueError("Missing or conflicting Playwright MCP tools")
         disposers = []

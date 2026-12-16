@@ -601,10 +601,8 @@ async def list_mcp_servers(request: Request) -> dict[str, Any]:
 async def upsert_mcp_server(body: dict[str, Any], request: Request) -> Any:
     try:
         mgr = _mcp(request)
-        cfg = mgr.upsert_server(body)
-        dsh_state = getattr(request.app.state, "dsh", None)
-        if dsh_state is not None and getattr(dsh_state, "registry", None) is not None:
-            mgr.sync_tools_into(dsh_state.registry, server_id=cfg.id)
+        cfg = mgr.upsert_server({**body, "tools": []})
+        await mgr.connect(cfg.id)
     except HarnessError as error:
         return _err(error)
     return {"server": cfg.to_dict()}
@@ -613,8 +611,8 @@ async def upsert_mcp_server(body: dict[str, Any], request: Request) -> Any:
 @router.delete("/mcp/servers/{server_id}")
 async def delete_mcp_server(server_id: str, request: Request) -> dict[str, Any]:
     mgr = _mcp(request)
-    mgr.unregister_server_tools(server_id)
     removed = mgr.delete_server(server_id)
+    await mgr.drain(server_id)
     return {"ok": True, "removed": removed}
 
 
@@ -623,9 +621,6 @@ async def test_mcp_server(server_id: str, request: Request) -> Any:
     try:
         mgr = _mcp(request)
         result = await mgr.test_connection(server_id)
-        dsh_state = getattr(request.app.state, "dsh", None)
-        if dsh_state is not None and getattr(dsh_state, "registry", None) is not None:
-            mgr.sync_tools_into(dsh_state.registry, server_id=server_id)
         return result
     except HarnessError as error:
         return _err(error)

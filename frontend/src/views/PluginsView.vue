@@ -8,6 +8,7 @@ import {
   type BuiltinConfig,
   deleteMcpServer,
   listMcpServers,
+  mcpConnectionLabel,
   listSkills,
   testMcpServer,
   upsertMcpServer,
@@ -16,6 +17,7 @@ import {
   type McpTransport,
   type SkillRecord,
 } from '@/api/phase6'
+import { useMcpStatus } from '@/utils/useMcpStatus'
 import type { ContextOverviewRange, ContextPluginConfig } from '@/api/contextInsights'
 import ContextIcon from '@/components/context/ContextIcon.vue'
 import { useCatalogStore } from '@/stores/catalog'
@@ -455,6 +457,8 @@ function onDocPointerDown(event: PointerEvent): void {
   if (infoOpen.value && !target.closest('.pm-info-wrap')) infoOpen.value = false
   if (openDropdown.value && !target.closest('.pm-dd-wrap')) openDropdown.value = null
 }
+
+useMcpStatus(mcpServers, () => activeTab.value === 'connectors')
 
 onMounted(async () => {
   await contextPlugin.loadConfig()
@@ -1223,12 +1227,12 @@ onBeforeUnmount(() => {
                 <span class="pm-row-body">
                   <span class="pm-row-head">
                     <span class="pm-row-title">{{ srv.name || srv.id }}</span>
-                    <span class="pm-beta-tag">{{ srv.transport }}</span>
+                    <span class="pm-beta-tag">{{ srv.transport }} · {{ mcpConnectionLabel(srv) }}</span>
                   </span>
                   <span class="pm-row-desc pm-mono">
                     {{ srv.transport === 'stdio' ? `${srv.command ?? ''} ${(srv.args ?? []).join(' ')}` : srv.url }}
                   </span>
-                  <span v-if="testResults[srv.id]" class="pm-test-msg" :class="{ 'is-err': !testResults[srv.id]?.ok }">
+                  <span v-if="testResults[srv.id] && testResults[srv.id]?.ok === (srv.status === 'connected')" class="pm-test-msg" :class="{ 'is-err': !testResults[srv.id]?.ok }">
                     {{
                       testResults[srv.id]?.ok
                         ? `连接正常 · 发现 ${testResults[srv.id]?.tools?.length ?? 0} 个工具`

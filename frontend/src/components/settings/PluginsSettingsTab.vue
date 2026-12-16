@@ -14,6 +14,7 @@ import {
   deleteMcpServer,
   listBuiltinPlugins,
   listMcpServers,
+  mcpConnectionLabel,
   listSkills,
   testMcpServer,
   upsertMcpServer,
@@ -24,6 +25,7 @@ import {
   type McpTransport,
   type SkillRecord,
 } from '@/api/phase6'
+import { useMcpStatus } from '@/utils/useMcpStatus'
 import Icon from '@/components/common/Icon.vue'
 
 const FALLBACK_PRESETS: BuiltinPluginPreset[] = [
@@ -207,6 +209,8 @@ function onDocPointerDown(event: PointerEvent): void {
   if (presetMenuEl.value && target && presetMenuEl.value.contains(target)) return
   presetMenuOpen.value = false
 }
+
+useMcpStatus(servers)
 
 onMounted(() => {
   void loadAll()
@@ -454,7 +458,7 @@ onBeforeUnmount(() => {
           <li v-for="srv in servers" :key="srv.id" class="mcp-row">
             <div class="mcp-row__top">
               <span class="mcp-row__name">{{ srv.name || srv.id }}</span>
-              <span class="bp-card__badge">{{ srv.transport }}</span>
+              <span class="bp-card__badge">{{ srv.transport }} · {{ mcpConnectionLabel(srv) }}</span>
               <div class="mcp-row__actions">
                 <button
                   type="button"
@@ -472,7 +476,7 @@ onBeforeUnmount(() => {
             <div class="mcp-row__ep">
               {{ srv.transport === 'http' ? srv.url : `${srv.command ?? ''} ${(srv.args ?? []).join(' ')}` }}
             </div>
-            <div v-if="testResults[srv.id]" class="mcp-row__probe">
+            <div v-if="testResults[srv.id] && testResults[srv.id]?.ok === (srv.status === 'connected')" class="mcp-row__probe">
               <span v-if="testResults[srv.id]?.ok" class="probe-ok">
                 连接成功 · {{ testResults[srv.id]?.latencyMs ?? 0 }}ms · {{ testResults[srv.id]?.tools?.length ?? 0 }} 个工具
               </span>

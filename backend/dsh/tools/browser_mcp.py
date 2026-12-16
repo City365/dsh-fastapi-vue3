@@ -12,11 +12,11 @@ MAX_INSTRUCTION_BYTES = 32768
 MAX_PROJECTION_BYTES = 8192
 
 
-def attributed(server, instructions):
+def attributed(server, instructions, limit=MAX_INSTRUCTION_BYTES):
     if not isinstance(instructions, str) or not instructions.strip():
         return ""
     value = f"### MCP server: {server}\n\n{instructions.strip()}"
-    if len(value.encode()) > MAX_INSTRUCTION_BYTES:
+    if len(value.encode()) > limit:
         raise HarnessError("MCP server instructions too large", "MCP_INSTRUCTIONS_TOO_LARGE")
     return value
 
@@ -52,7 +52,7 @@ class ResourceTool(ToolDefinition):
         self.parameters = {
             "type": "object", "additionalProperties": False,
             "properties": {
-                "server": {"type": "string", "enum": [provider.name]},
+                "server": {"type": "string"},
                 ("uri" if read else "cursor"): {"type": "string"},
             },
             "required": ["server", "uri"] if read else ["server"],
@@ -62,14 +62,19 @@ class ResourceTool(ToolDefinition):
         return True
 
     async def execute(self, args, exec_ctx):
-        if not isinstance(args, dict) or args.get("server") != self.provider.name:
+        if not isinstance(args, dict) or not isinstance(args.get("server"), str):
+            raise HarnessError("Missing server", "INVALID_ARGS")
+        provider = self.provider
+        if hasattr(provider, "resource_provider"):
+            provider = provider.resource_provider(args["server"], exec_ctx)
+        if provider is None or args["server"] != provider.name:
             raise HarnessError("MCP resource server unavailable in this session", "INVALID_ARGS")
         params = {k: v for k, v in args.items() if k != "server"}
         read = self.field == "contents"
         if (params.keys() - ({"uri"} if read else {"cursor"}) or (read and not params.get("uri"))
                 or any(not isinstance(v, str) for v in params.values())):
             raise HarnessError("Invalid MCP resource arguments", "INVALID_ARGS")
-        result = await self.provider.call(self.method, params, exec_ctx)
+        result = await provider.call(self.method, params, exec_ctx)
         value = result.get("resource")
         if not isinstance(value, dict) or not isinstance(value.get(self.field), list):
             raise HarnessError("Malformed resource reply", "MCP_INVALID_RESPONSE")
@@ -77,4 +82,5 @@ class ResourceTool(ToolDefinition):
 
     def render(self, args, value):
         body = json.dumps(without_blobs(value), ensure_ascii=False, separators=(",", ":"))
-        return [TextBlock(text=bounded(f"MCP server: {self.provider.name}\n{body}"))]
+        server = args.get("server") or getattr(self.provider, "name", "MCP")
+        return [TextBlock(text=bounded(f"MCP server: {server}\n{body}"))]

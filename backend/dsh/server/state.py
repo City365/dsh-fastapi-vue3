@@ -66,6 +66,7 @@ from dsh.llm.mock import MockAdapter
 from dsh.llm.multi_provider import MultiProviderManager
 from dsh.llm.runtime import LlmRuntime
 from dsh.mcp import McpManager
+from dsh.tools.browser_mcp import RESOURCE_METHODS
 from dsh.plan import EnterPlanModeTool, ExitPlanModeTool, PlanManager
 from dsh.preset import AgentPreset, PresetRegistry
 from dsh.preset.standard import load_windows_standard_tools
@@ -631,6 +632,7 @@ class AppState:
             self.windows_standard_tools.register(SkillTool(self._windows_standard_context.skills))
             self.windows_standard_tools.register(LoadSkillTool(self._windows_standard_context.skills))
         self.mcp: McpManager = McpManager(home, attachment_store=self.attachments)
+        self.mcp.host = self
         self._agents: dict[str, Any] = {}
         self._sessions: dict[str, Session] = {}
         self._bridged_sessions: set[str] = set()
@@ -870,7 +872,7 @@ class AppState:
                 False,
                 f'Tool "{tool_name}" is not available under agent preset "{preset.id}".',
             )
-        if not preset.allowMcpTools and tool_name.startswith("mcp__"):
+        if not preset.allowMcpTools and (tool_name.startswith("mcp__") or tool_name in RESOURCE_METHODS):
             return (
                 False,
                 f'MCP tool "{tool_name}" is disabled under agent preset "{preset.id}".',
@@ -957,6 +959,8 @@ class AppState:
                 if isinstance(fn, dict):
                     name = fn.get("name")
             if isinstance(name, str):
+                if (name.startswith("mcp__") or name in RESOURCE_METHODS) and not self.mcp.allowed(name, session):
+                    continue
                 if self.browser and name in self.browser.tool_names and not self.browser.visible(session):
                     continue
                 allowed, _ = self._is_tool_allowed_by_preset(session, name)
@@ -989,7 +993,7 @@ class AppState:
 
     def _session_dynamic_prompt_sections(self, session: Session) -> list[str]:
         """Inject active permission policy, plan-mode status, and team collaboration guidance."""
-        browser_sections = self.browser.prompt(session) if self.browser else []
+        browser_sections = self.mcp.prompt(session) + (self.browser.prompt(session) if self.browser else [])
         if self.uses_windows_standard_context(session):
             return browser_sections
         if self._is_employee_directory(session):
@@ -1405,6 +1409,8 @@ class AppState:
             self.browser.release(session_id)
         self._agents.pop(session_id, None)
         self._sessions.pop(session_id, None)
+        for sid in self.mcp._servers:
+            self.mcp.loaded.pop((sid, session_id), None)
         self._bridged_sessions.discard(session_id)
         self._pending.pop(session_id, None)
         if self.persistent_shells.has_live_shell(session_id):
@@ -2632,6 +2638,7 @@ class AppState:
 
     def close(self) -> None:
         """Cancel every background turn and dispose the runtime context."""
+        self.mcp.close()
         if self.browser:
             self.browser.close()
         for task in list(self._tasks.values()):
@@ -2659,6 +2666,7 @@ class AppState:
                 task.cancel()
             if turns:
                 await asyncio.gather(*turns, return_exceptions=True)
+            await self.mcp.close_all()
             if self.browser:
                 await self.browser.close_all()
             await self.jobs.close_all()
@@ -3473,6 +3481,7 @@ def build_state(home: Path | None = None) -> AppState:
             browser = BrowserProvider(state, os.environ["DSH_BROWSER_ORIGINS"])
             browser.install()
             state.browser = browser
+            state.mcp.sync_resources()
         except Exception as error:
             warnings.append(f"browser-use: {error}")
 
