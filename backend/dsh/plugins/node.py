@@ -5,6 +5,8 @@ import os
 import queue
 import shutil
 import subprocess
+import uuid
+from contextlib import suppress
 from pathlib import Path
 
 from dsh.contracts import HarnessError, TextBlock, ToolDefinition
@@ -106,7 +108,6 @@ class Worker:
                str(FRONT / "scripts/plugin-runtime.mjs"), str(entry)]
         self.proc = subprocess.Popen(cmd, cwd=directory, env=environment(), creationflags=FLAGS,
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        self.lock = asyncio.Lock()
         self.closed = False
         self.disposers = []
         self.monitor = None
@@ -138,6 +139,10 @@ class Worker:
             raise HarnessError("插件调用超时。", "PLUGIN_CRASH") from None
         except (queue.Full, ValueError, TypeError):
             raise HarnessError("插件消息无效或通道繁忙。", "PLUGIN_ERROR") from None
+        return self.unpack(reply)
+
+    @staticmethod
+    def unpack(reply):
         if "error" in reply:
             code = "PLUGIN_CRASH" if reply.get("crash") else "PLUGIN_ERROR"
             raise HarnessError(str(reply["error"])[:500], code)
@@ -199,7 +204,8 @@ class Worker:
             dispose()
         try:
             if self.proc.poll() is None:
-                self.channel.send({"op": "stop"})
+                if not self.channel.ended:
+                    self.channel.send({"op": "stop"})
                 self.proc.wait(timeout=.45)
         except (OSError, queue.Full, subprocess.TimeoutExpired):
             if self.proc.poll() is None:
@@ -209,8 +215,11 @@ class Worker:
             self.channel.finish()
             self.channel.reader.join(.2)
             self.channel.writer.join(.2)
-            self.proc.stdin.close()
-            self.proc.stdout.close()
+            # Windows may report EINVAL flushing a buffered pipe after peer exit.
+            # Preserve the original failure and still close the other endpoint.
+            for pipe in (self.proc.stdin, self.proc.stdout):
+                with suppress(OSError):
+                    pipe.close()
 
 
 class RemoteTool(ToolDefinition):
@@ -232,33 +241,46 @@ class RemoteTool(ToolDefinition):
                                     or exec_ctx.session.id != exec_ctx.session_id
                                     or not worker.plane.state._is_tool_allowed_by_preset(exec_ctx.session, self.name)[0]):
             raise HarnessError("智能体无权访问此工具。", "PERMISSION_DENIED")
-        async with worker.lock:
-            if worker.closed or exec_ctx.signal.is_set():
-                raise HarnessError("插件已停止或调用已取消。", "PLUGIN_CLOSED")
-            payload = dict(op="call", name=self.name, args=args, context=dict(
-                sessionId=exec_ctx.session_id, callId=exec_ctx.call_id, cwd=exec_ctx.cwd))
-            call = asyncio.create_task(asyncio.to_thread(worker.request, payload, self.timeout_ms / 1000))
-            abort = asyncio.create_task(exec_ctx.signal.wait())
-            try:
-                await asyncio.wait([call, abort], return_when=asyncio.FIRST_COMPLETED)
-                if abort.done():
-                    raise asyncio.CancelledError
-                result = call.result()
-                if worker.closed:
-                    raise HarnessError("插件已卸载。", "PLUGIN_CLOSED")
-                if result.get("blocks"):
-                    exec_ctx.rendered_content = [TextBlock(text=b["text"]) for b in result["blocks"]]
-                return result.get("value")
-            except asyncio.CancelledError:
-                worker.close()
-                await asyncio.gather(call, return_exceptions=True)
-                raise
-            except HarnessError as error:
-                if error.code == "PLUGIN_CRASH":
+        if worker.closed or exec_ctx.signal.is_set():
+            raise HarnessError("插件已停止或调用已取消。", "PLUGIN_CLOSED")
+        token = uuid.uuid4().hex
+        payload = dict(op="call", token=token, name=self.name, args=args, context=dict(
+            sessionId=exec_ctx.session_id, callId=exec_ctx.call_id, cwd=exec_ctx.cwd))
+        try:
+            call = asyncio.wrap_future(worker.channel.begin(payload))
+        except (queue.Full, ValueError, TypeError):
+            raise HarnessError("插件消息无效或通道繁忙。", "PLUGIN_ERROR") from None
+        abort = asyncio.create_task(exec_ctx.signal.wait())
+        try:
+            done, _ = await asyncio.wait([call, abort], timeout=self.timeout_ms / 1000,
+                                         return_when=asyncio.FIRST_COMPLETED)
+            if not done:
+                raise TimeoutError
+            if abort in done:
+                raise asyncio.CancelledError
+            result = worker.unpack(call.result())
+            if worker.closed:
+                raise HarnessError("插件已卸载。", "PLUGIN_CLOSED")
+            if result.get("blocks"):
+                exec_ctx.rendered_content = [TextBlock(text=b["text"]) for b in result["blocks"]]
+            return result.get("value")
+        except (asyncio.CancelledError, TimeoutError) as error:
+            if not call.done() and not worker.closed:
+                try:
+                    worker.channel.send(dict(op="cancel", token=token))
+                    await asyncio.wait_for(asyncio.shield(call), 1)
+                except (queue.Full, TimeoutError):
+                    # Synchronous code blocking the worker cannot process cancellation.
                     worker.close()
-                raise
-            finally:
-                abort.cancel()
+            if isinstance(error, TimeoutError):
+                raise HarnessError("插件调用超时。", "PLUGIN_ERROR") from None
+            raise
+        except HarnessError as error:
+            if error.code == "PLUGIN_CRASH":
+                worker.close()
+            raise
+        finally:
+            abort.cancel()
 
 
 class Adapter:

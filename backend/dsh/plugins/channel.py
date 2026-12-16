@@ -14,6 +14,8 @@ class Channel:
         self.peer = uuid.uuid4().hex
         self.pending = {}
         self.clients = {}
+        self.transfers = {}
+        self.transfer_lock = threading.Lock()
         self.lock = threading.Lock()
         self.outbox = queue.Queue(64)
         self.ended = False
@@ -97,12 +99,79 @@ class Channel:
                 if name not in (self.bindings or ()):
                     raise ValueError("Undeclared service")
                 provider = self.worker.dependencies[name].channel
-                provider.clients[self.peer, name] = self
-                target = provider.begin(dict(op="service", peer=self.peer, service=name,
-                                             data=rpc["data"]), self)
+                self.forward(key, name, provider, rpc["data"])
+                return
             target.add_done_callback(lambda future: self.respond(key, future.result()))
         except (KeyError, ValueError, TypeError, HarnessError, queue.Full):
             self.respond(key, {"error": "Plugin endpoint unavailable"})
+
+    def forward(self, key, name, provider, data):
+        # Never trust client-supplied snapshots or recipient identities.
+        if not isinstance(data, dict):
+            raise ValueError("Invalid service request")
+        grants = []
+        refs = data.get("references", [])
+        if not isinstance(refs, list) or len(refs) > 64:
+            raise ValueError("Invalid references")
+        for pos, (index, token, origin) in enumerate(refs):
+            if origin not in self.bindings:
+                raise ValueError("Undeclared reference")
+            source = self.worker.dependencies[origin].channel
+            if source is provider:
+                continue
+            if (origin not in (provider.bindings or ()) or
+                    provider.worker.dependencies[origin].channel is not source):
+                raise ValueError("Recipient lacks source binding")
+            grants.append((pos, index, token, origin, source))
+
+        # A close can overtake a call while its grants are being minted.
+        # Serialize the final enqueue with close so a cancelled call cannot start late.
+        slot = (name, data["id"])
+        if data["op"] == "close":
+            with self.transfer_lock:
+                cancelled = self.transfers.pop(slot, None)
+            if cancelled is not None:
+                self.respond(cancelled, {"error": "Call cancelled"})
+                self.respond(key, {"result": {}})
+                return
+        transferring = bool(grants)
+        if transferring:
+            with self.transfer_lock:
+                if slot in self.transfers:
+                    raise ValueError("Duplicate transfer")
+                self.transfers[slot] = key
+
+        def advance(previous=None):
+            try:
+                if self.ended or provider.ended:
+                    raise ValueError("Disconnected")
+                if previous:
+                    pos, index, origin, future = previous
+                    result = future.result()["result"]
+                    refs[pos] = [index, result["ref"], origin, result["snapshot"]]
+                if grants:
+                    pos, index, token, origin, source = grants.pop()
+                    source.clients[provider.peer, origin] = provider
+                    grant = source.begin(dict(op="grant", peer=self.peer, recipient=provider.peer,
+                                              service=origin, ref=token), self)
+                    grant.add_done_callback(lambda f: advance((pos, index, origin, f)))
+                    return
+                with self.transfer_lock:
+                    if transferring:
+                        if self.transfers.get(slot) != key:
+                            return
+                        del self.transfers[slot]
+                    provider.clients[self.peer, name] = self
+                    target = provider.begin(dict(op="service", peer=self.peer, service=name, data=data), self)
+                target.add_done_callback(lambda future: self.respond(key, future.result()))
+            except (KeyError, TypeError, ValueError, HarnessError, queue.Full):
+                if transferring:
+                    with self.transfer_lock:
+                        if self.transfers.get(slot) == key:
+                            del self.transfers[slot]
+                self.respond(key, {"error": "Plugin endpoint unavailable"})
+
+        advance()
 
     def detach(self, client):
         for name in client.bindings or ():

@@ -10,9 +10,11 @@ const tools = new Map()
 const sections = new Map()
 const write = process.stdout.write.bind(process.stdout)
 console.log = console.info = console.debug = console.error
-let controller, current, ready = false
+const running = new Map()
+const tasks = new Set()
+let ready = false
 const calls = new AsyncLocalStorage()
-channel.connect(reply)
+channel.connect(reply, () => calls.getStore()?.signal)
 const exportsByName = new Map()
 const providers = new Map()
 const skills = new Map()
@@ -170,6 +172,7 @@ async function start(config, available, composition) {
 
 async function invoke(msg) {
   if (msg.op === 'start') return start(msg.config, msg.available, msg.composition)
+  if (msg.op === 'grant') return channel.grant(msg)
   if (msg.op === 'service') return channel.serve(msg, exportsByName)
   if (msg.op === 'callback') return channel.notify(msg)
   if (msg.op === 'skill') {
@@ -179,25 +182,29 @@ async function invoke(msg) {
   }
   const tool = tools.get(msg.name)
   if (!tool) throw Error('Tool unavailable')
-  controller = new AbortController()
+  const controller = new AbortController()
+  running.set(msg.token, controller)
   const activeAgent = Object.freeze({ id: msg.context.sessionId, session: Object.freeze({ id: msg.context.sessionId, cwd: msg.context.cwd }) })
-  const scope = {agent:activeAgent}
+  const scope = {agent:activeAgent, signal:controller.signal}
   let value, blocks
   try {
     const exec = { ...msg.context, agent: activeAgent, signal: controller.signal,
       definition: tool, name: msg.name, arguments: msg.args }
-    const result = await calls.run(scope, () => root.waterfall('tools/execute', exec, async () => {
+    const execution = calls.run(scope, () => root.waterfall('tools/execute', exec, async () => {
       const canonical = await tool.execute(msg.args, exec)
       const content = tool.output?.render?.(msg.args, canonical) ?? [
         { type: 'text', text: typeof canonical === 'string' ? canonical : JSON.stringify(canonical) },
       ]
       return { isError:false, value:canonical, content }
     }))
+    const result = await Promise.race([execution, new Promise((_, reject) => {
+      controller.signal.addEventListener('abort', () => reject(Error('Call cancelled')), {once:true})
+    })])
     if (result?.isError) throw Error(result.error?.message || 'Tool rejected by plugin')
     if (!result || !Object.hasOwn(result, 'value')) throw Error('Plugin blocked execution')
     value = result.value
     blocks = result.content
-  } finally { scope.agent = undefined }
+  } finally { scope.agent = undefined; running.delete(msg.token) }
   if (blocks && !blocks.every(b => b.type === 'text' && typeof b.text === 'string')) throw Error('Unsupported result format')
   return { value, blocks }
 }
@@ -212,21 +219,22 @@ input.on('line', line => {
   const msg = JSON.parse(line)
   if (msg.op === 'response') return channel.response(msg)
   if (msg.op === 'disconnect') return void channel.disconnect(msg.peer)
+  if (msg.op === 'cancel') return running.get(msg.token)?.abort()
   if (msg.op === 'stop') {
-    controller?.abort()
     input.close()
     return
   }
   const task = invoke(msg)
     .then(result => reply({ request:msg.request, result }))
     .catch(error => reply({ request:msg.request, error:String(error?.message ?? error).slice(0,500) }))
-  if (msg.op === 'start' || msg.op === 'call') current = task
+  tasks.add(task)
+  task.finally(() => tasks.delete(task))
 })
 input.on('close', async () => {
-  controller?.abort()
+  for (const controller of running.values()) controller.abort()
   channel.shutdown()
   await channel.disconnect()
-  await current
+  await Promise.allSettled(tasks)
   await root.fiber.dispose()
   process.exit(0)
 })

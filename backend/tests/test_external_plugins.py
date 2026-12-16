@@ -128,8 +128,12 @@ async def test_inflight_teardown(lab, cancel):
         assert (await web.delete(ITEM)).is_success
     with pytest.raises(asyncio.CancelledError if cancel else HarnessError):
         await asyncio.wait_for(task, 3)
-    assert tool.worker.proc.poll() is not None
-    assert not host.registry.resolve("lab_echo")
+    if cancel:
+        assert tool.worker.proc.poll() is None
+        assert (await tool.execute({}, context(host)))["label"] == "alpha"
+    else:
+        assert tool.worker.proc.poll() is not None
+        assert not host.registry.resolve("lab_echo")
     assert host.registry.resolve("read") and (await web.get(ROOT)).is_success
 
 
