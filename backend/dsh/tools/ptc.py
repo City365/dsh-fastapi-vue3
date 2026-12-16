@@ -16,7 +16,7 @@ from dsh.contracts import HarnessError, TextBlock, ToolDefinition
 from dsh.sandbox.escalation import escalation_schema_fields, resolve_tool_sandbox_policy
 from dsh.tools import ptc_node
 from dsh.tools.ptc_images import program_value, stored_block
-from dsh.tools.pipeline import aborted_result, failure_result
+from dsh.tools.pipeline import ToolPipeline, aborted_result, failure_result
 from dsh.tools.registry import ToolRegistry
 
 
@@ -123,6 +123,9 @@ class RunCode(ToolDefinition):
             self.description = ptc_node.instructions()
         self.host = host
         self.session = session
+        self.tools = host.plugins.plane("ptc").registry
+        self.scoped_pipeline = ToolPipeline(self.tools, cwd=session.header.cwd or host.settings.cwd,
+                                            policy_gate=host._enforce_tool_policy, spill_store=host.spill)
         self.lock = asyncio.Lock()
         self.resources = AsyncExitStack()
         self.images = {}
@@ -157,7 +160,7 @@ class RunCode(ToolDefinition):
             raise
 
     def bind(self):
-        tools = self.host._filter_session_tools(self.session, self.host.registry.list())
+        tools = self.host._filter_session_tools(self.session, self.tools.list())
         self.bound = {t.name: t for t in tools if t.name != self.name}
         declarations = []
         for name, tool in sorted(self.bound.items()):
@@ -237,9 +240,10 @@ class Program:
         ctx.session.append("tool/ptc-dispatch-start", ids, ignorable=True)
         result = aborted_result()
         try:
-            if self.host.registry.resolve(name) is not self.bound[name]:
+            if self.entry.tools.resolve(name) is not self.bound[name]:
                 raise ValueError("UNKNOWN_TOOL: " + name)
-            result = await self.host.pipeline.execute(
+            pipeline = self.host.pipeline if self.host.registry.resolve(name) else self.entry.scoped_pipeline
+            result = await pipeline.execute(
                 name=name, arguments=json.dumps(args, allow_nan=False), call_id=sub,
                 root_call_id=ctx.call_id, session_id=ctx.session_id, signal=ctx.signal, cwd=ctx.cwd,
             )
@@ -270,7 +274,7 @@ class Program:
             call = self.queue[0]
             name = call["name"]
             tool = self.bound.get(name)
-            if (tool is None or self.host.registry.resolve(name) is not tool
+            if (tool is None or self.entry.tools.resolve(name) is not tool
                     or not self.host._filter_session_tools(self.ctx.session, [tool])):
                 raise ValueError("UNKNOWN_TOOL: " + name)
             try:

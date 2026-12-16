@@ -32,6 +32,9 @@ export interface PluginSidebarContribution {
 }
 
 export interface InstalledPluginRecord {
+  agentPreset?: string
+  requires?: string[]
+  provides?: string[]
   connectorId?: string
   runtime?: string
   runtimeStatus?: string
@@ -58,6 +61,7 @@ export interface InstalledPluginRecord {
 
 export const usePluginHostStore = defineStore('pluginHost', () => {
   const plugins = ref<InstalledPluginRecord[]>([])
+  const agentPresets = ref<string[]>([])
   const pluginsDir = ref<string>('')
   const loaded = ref(false)
   const loading = ref(false)
@@ -135,9 +139,11 @@ export const usePluginHostStore = defineStore('pluginHost', () => {
       if (res.ok) {
         const body = (await res.json()) as {
           plugins?: InstalledPluginRecord[]
+          agentPresets?: string[]
           pluginsDir?: string
         }
         plugins.value = body.plugins ?? []
+        if (body.agentPresets) agentPresets.value = body.agentPresets
         pluginsDir.value = body.pluginsDir ?? ''
       }
       loaded.value = true
@@ -156,9 +162,11 @@ export const usePluginHostStore = defineStore('pluginHost', () => {
       if (res.ok) {
         const body = (await res.json()) as {
           plugins?: InstalledPluginRecord[]
+          agentPresets?: string[]
           pluginsDir?: string
         }
         plugins.value = body.plugins ?? []
+        if (body.agentPresets) agentPresets.value = body.agentPresets
         pluginsDir.value = body.pluginsDir ?? ''
       }
     } finally {
@@ -167,11 +175,11 @@ export const usePluginHostStore = defineStore('pluginHost', () => {
     return plugins.value
   }
 
-  async function installLocal(path: string, config: Record<string, unknown> = {}): Promise<InstalledPluginRecord> {
+  async function installLocal(path: string, config: Record<string, unknown> = {}, agentPreset = ''): Promise<InstalledPluginRecord> {
     const res = await fetch(`${API_BASE}/plugins/install`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ path, config }),
+      body: JSON.stringify({ path, config, agentPreset }),
     })
     const body = (await res.json()) as {
       plugin?: InstalledPluginRecord
@@ -216,6 +224,7 @@ export const usePluginHostStore = defineStore('pluginHost', () => {
   return {
     plugins,
     pluginsDir,
+    agentPresets,
     loaded,
     loading,
     enabledPlugins,

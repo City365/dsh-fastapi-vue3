@@ -57,19 +57,33 @@ def bundle(src, dest, package):
                             stderr=subprocess.PIPE, creationflags=FLAGS)
     if result.returncode:
         raise ValueError("插件打包失败，请检查入口和本地依赖。" + result.stderr.decode(errors="replace")[:350])
+    assets = src / "assets"
+    if assets.is_dir() and package.get("name") == "@deepseek-ai/dsh-skill-office":
+        shutil.copytree(assets, dest / "assets")
     (dest / "package.json").write_text(json.dumps({"name": package.get("name"), "version": package.get("version"),
                                                    "type": "module"}), encoding="utf8")
     return True
 
 
 class Worker:
-    def __init__(self, directory, config):
+    def __init__(self, directory, config, plane):
+        self.plane = plane
+        self.dependents = set()
+        self.dependencies = dict(plane.services)
+        self.io_lock = threading.Lock()
         node = shutil.which("node")
         entry = (directory / ENTRY).resolve()
         if not node or not entry.is_file() or directory.resolve() not in entry.parents:
             raise ValueError("缺少 Node 或 Cordis 入口。")
         roots = [directory.resolve(), FRONT / "node_modules"]
-        for raw in os.environ.get("DSH_PLUGIN_READ_ROOTS", "").split(os.pathsep):
+        if plane.preset:
+            grants = json.loads(os.environ.get("DSH_PLUGIN_PRESET_READ_ROOTS", "{}"))
+            paths = grants.get(plane.preset, []) if isinstance(grants, dict) else []
+            if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
+                raise ValueError("预设插件读取权限必须是绝对路径列表。")
+        else:
+            paths = os.environ.get("DSH_PLUGIN_READ_ROOTS", "").split(os.pathsep)
+        for raw in paths:
             if raw and Path(raw).is_absolute():
                 roots.append(Path(raw).resolve())
         cmd = [node, "--permission", "--max-old-space-size=128", *("--allow-fs-read=" + str(p) for p in roots),
@@ -81,7 +95,13 @@ class Worker:
         self.disposers = []
         self.monitor = None
         try:
-            info = self.request(dict(op="start", config=config), 6)
+            available = {k: v.services[k] for k, v in self.dependencies.items()}
+            info = self.request(dict(op="start", config=config, available=available), 6)
+            self.dependencies = {key: self.dependencies[key] for key in info["dependencies"]}
+            self.services = info["services"]
+            self.skills = {v["name"]: str(v.get("description", ""))[:500] for v in info["skills"]}
+            if len(self.skills) > 64 or any(not isinstance(k, str) or len(k) > 100 for k in self.skills):
+                raise ValueError("插件技能清单超过上限。")
             self.tools = [RemoteTool(self, spec) for spec in info["tools"]]
             self.sections = [s for s in info["sections"] if s.strip()]
             if len(self.tools) > 128 or sum(len(s.encode()) for s in self.sections) > 32768:
@@ -91,18 +111,38 @@ class Worker:
             raise
 
     def request(self, message, timeout):
+        # RPC only travels to already active providers. A single writer owns each pipe.
+        if not self.io_lock.acquire(timeout=timeout):
+            raise HarnessError("服务忙。", "PLUGIN_BUSY")
+        try:
+            return self._exchange(message, timeout)
+        finally:
+            self.io_lock.release()
+
+    def _exchange(self, message, timeout):
         if self.closed:
             raise HarnessError("插件已停止。", "PLUGIN_CLOSED")
         timer = threading.Timer(timeout, self.proc.kill)
         timer.daemon = True
         timer.start()
         try:
-            self.proc.stdin.write(json.dumps(message, allow_nan=False).encode() + b"\n")
-            self.proc.stdin.flush()
-            line = self.proc.stdout.readline((1 << 20) + 2)
-            if not line.endswith(b"\n"):
-                raise EOFError
-            reply = json.loads(line)
+            while True:
+                self.proc.stdin.write(json.dumps(message, allow_nan=False).encode() + b"\n")
+                self.proc.stdin.flush()
+                line = self.proc.stdout.readline((1 << 20) + 2)
+                if not line.endswith(b"\n"):
+                    raise EOFError
+                reply = json.loads(line)
+                if "rpc" not in reply:
+                    break
+                rpc = reply["rpc"]
+                message = dict(op="response", id=rpc["id"])
+                try:
+                    provider = self.dependencies[rpc["service"]]
+                    message["value"] = provider.request(dict(op="service", service=rpc["service"],
+                                                             method=rpc["method"], args=rpc["args"]), min(timeout, 5))
+                except (KeyError, HarnessError) as exc:
+                    message["error"] = str(exc)[:500]
             if "error" in reply:
                 raise HarnessError(str(reply["error"])[:500], "PLUGIN_ERROR")
             return reply["result"]
@@ -116,6 +156,7 @@ class Worker:
     def check(self, registry, previous=None):
         if self.closed or self.proc.poll() is not None:
             raise ValueError("插件进程已退出。")
+        self.plane.check(self, previous)
         existing = previous.tools if previous else []
         names = set()
         for tool in self.tools:
@@ -125,10 +166,11 @@ class Worker:
             names.add(tool.name)
 
     def mount(self, scope, state):
-        self.check(state.registry)
+        self.check(self.plane.registry)
         scope.effect(self.close)
+        self.plane.publish(self)
         for tool in self.tools:
-            self.disposers.append(state.registry.register(tool))
+            self.disposers.append(self.plane.registry.register(tool))
 
         try:
             loop = asyncio.get_running_loop()
@@ -148,12 +190,14 @@ class Worker:
         self.closed = True
         if self.monitor:
             self.monitor.cancel()
+        for child in tuple(self.dependents):
+            child.close()
         for dispose in self.disposers:
             dispose()
         try:
             if self.proc.poll() is None:
                 # A blocked writer must not stall the event loop during teardown.
-                if self.lock.locked():
+                if self.io_lock.locked():
                     timer = threading.Timer(.4, self.proc.kill)
                     timer.daemon = True
                     timer.start()
@@ -167,7 +211,8 @@ class Worker:
                     if timer:
                         timer.cancel()
         except (OSError, ValueError, subprocess.TimeoutExpired):
-            self.proc.kill()
+            if self.proc.poll() is None:
+                self.proc.kill()
             self.proc.wait()
         finally:
             self.proc.stdin.close()
@@ -189,6 +234,10 @@ class RemoteTool(ToolDefinition):
 
     async def execute(self, args, exec_ctx):
         worker = self.worker
+        if worker.plane.preset and (not worker.plane.accepts(exec_ctx.session)
+                                    or exec_ctx.session.id != exec_ctx.session_id
+                                    or not worker.plane.state._is_tool_allowed_by_preset(exec_ctx.session, self.name)[0]):
+            raise HarnessError("智能体无权访问此工具。", "PERMISSION_DENIED")
         async with worker.lock:
             if worker.closed or exec_ctx.signal.is_set():
                 raise HarnessError("插件已停止或调用已取消。", "PLUGIN_CLOSED")
@@ -219,13 +268,14 @@ class RemoteTool(ToolDefinition):
 
 
 class Adapter:
-    def __init__(self, directory):
+    def __init__(self, directory, plane):
+        self.plane = plane
         self.directory = directory
         self.worker = None
 
     def apply(self, scope, state, config):
         if not self.worker or self.worker.closed:
-            self.worker = Worker(self.directory, config)
+            self.worker = Worker(self.directory, config, self.plane)
         try:
             self.worker.mount(scope, state)
         except Exception:
@@ -233,8 +283,8 @@ class Adapter:
             raise
 
 
-async def prepare(directory, config):
-    operation = asyncio.create_task(asyncio.to_thread(Worker, directory, config))
+async def prepare(directory, config, plane):
+    operation = asyncio.create_task(asyncio.to_thread(Worker, directory, config, plane))
     try:
         return await asyncio.shield(operation)
     except asyncio.CancelledError:

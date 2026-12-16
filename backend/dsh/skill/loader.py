@@ -335,6 +335,7 @@ class SkillTool(ToolDefinition):
     """Model-facing ``skill`` tool matching DeepSeek Harness 0.2.2-rc.5 ``tool-skill``."""
 
     name = "skill"
+    plugin_lookup = None
     description = (
         "Load the full instructions for a skill. Call it before acting on a task that "
         "names or clearly matches a skill in the session skill catalog."
@@ -356,6 +357,10 @@ class SkillTool(ToolDefinition):
     async def execute(self, args: Any, exec_ctx: ToolRunContext) -> dict[str, Any]:
         payload = args if isinstance(args, dict) else {}
         name = str(payload.get("name") or "")
+        if self.plugin_lookup and exec_ctx.session:
+            plugin_skill = await self.plugin_lookup(name, exec_ctx.session)
+            if plugin_skill is not None:
+                return plugin_skill
         cwd = exec_ctx.cwd or None
         access = getattr(exec_ctx.sandbox_policy, "directory_access", None)
         doc = self._loader.load_skill(name, cwd=cwd, allowed=access.allows if access else None)

@@ -35,7 +35,10 @@ from typing import Any
 
 from fastapi import APIRouter, FastAPI
 
+from dsh.contracts import HarnessError
+
 from . import node
+from .scopes import Plane
 
 logger = logging.getLogger("dsh.plugins")
 
@@ -84,6 +87,7 @@ class PluginManifest:
     description: str = ""
     origin: str = "adapted"  # "adapted" | "local" | "converted"
     iconSvg: str = ""
+    agentPreset: str = ""
     backendEntry: str = ""
     uiEntry: str = ""  # Optional relative HTML/JS file inside plugin dir for iframe/ESM UI
     sidebarPanels: list[dict[str, Any]] = field(default_factory=list)
@@ -103,6 +107,7 @@ class PluginManifest:
             "description": self.description,
             "origin": self.origin,
             "iconSvg": self.iconSvg,
+            "agentPreset": self.agentPreset,
             "backendEntry": self.backendEntry,
             "uiEntry": self.uiEntry,
             "sidebarPanels": self.sidebarPanels,
@@ -129,6 +134,7 @@ class PluginManifest:
             description=str(raw.get("description") or ""),
             origin=str(raw.get("origin") or default_origin),
             iconSvg=str(raw.get("iconSvg") or ""),
+            agentPreset=str(raw.get("agentPreset") or ""),
             backendEntry=str(raw.get("backendEntry") or ""),
             uiEntry=str(raw.get("uiEntry") or ""),
             sidebarPanels=list(raw.get("sidebarPanels") or []),
@@ -152,6 +158,7 @@ class PluginRecord:
     configApplied: bool = True
     requiresReload: bool = False
     loadError: str | None = None
+    waitingFor: tuple[str, ...] = ()
     module: Any = None
     scope: Any = None
     router: APIRouter | None = None
@@ -192,6 +199,9 @@ class PluginRecord:
             "directory": str(self.directory) if self.directory else None,
             "loadError": self.loadError,
             "metadataOnly": self.metadata_only,
+            "requires": (list(self.module.worker.dependencies) if self.scope and isinstance(self.module, node.Adapter)
+                         else list(self.waitingFor)),
+            "provides": list(self.module.worker.services) if self.scope and isinstance(self.module, node.Adapter) else [],
             "runtime": "cordis" if self.manifest.backendEntry == node.ENTRY else (
                 "metadata" if self.metadata_only else "python" if self.directory else "builtin"),
             "loaded": self.runtime_status == "loaded",
@@ -296,10 +306,34 @@ class PluginRegistry:
         self.plugins_dir = self.home / "plugins"
         self.state_path = self.home / STATE_FILENAME
         self._state: Any = state
+        self.planes = {}
         self.mutations = asyncio.Lock()
         self._records: dict[str, PluginRecord] = {}
         self._persisted: dict[str, dict[str, Any]] = self._read_state()
         self.reload()
+
+    def plane(self, preset=""):
+        if preset not in self.planes:
+            self.planes[preset] = Plane(self._state, preset)
+        return self.planes[preset]
+
+    def _visible_planes(self, session):
+        if session is not None and not self._state._is_employee_directory(session):
+            preset = self._state._session_preset(session)
+            if preset and preset.allowSkills:
+                yield self.plane(preset.id)
+            if preset is None or preset.allowSkills:
+                yield self.plane()
+
+    async def load_skill(self, name, session):
+        for plane in self._visible_planes(session):
+            worker = plane.skills.get(name)
+            if worker:
+                value = await asyncio.to_thread(worker.request, dict(op="skill", name=name), 6)
+                if worker.closed:
+                    raise HarnessError("技能已卸载。", "PLUGIN_CLOSED")
+                return value
+        return None
 
     def bind_state(self, state: Any) -> None:
         """Bind the live ``AppState`` and activate enabled plugins that declare ``apply``."""
@@ -427,6 +461,7 @@ class PluginRegistry:
                 records[manifest.id] = rec
 
         self._records = records
+        self._restore_dependents()
         return list(records.values())
 
     def _attach_router(self, rec: PluginRecord, router: APIRouter) -> None:
@@ -446,7 +481,7 @@ class PluginRegistry:
         if rec.directory is None:
             return
         if rec.manifest.backendEntry == node.ENTRY:
-            rec.module = node.Adapter(rec.directory)
+            rec.module = node.Adapter(rec.directory, self.plane(rec.manifest.agentPreset) if self._state else None)
             return
         entry_path = (rec.directory / rec.manifest.backendEntry).resolve()
         if not entry_path.is_file() or rec.directory.resolve() not in entry_path.parents:
@@ -499,6 +534,18 @@ class PluginRegistry:
         apply_fn = getattr(rec.module, "apply", None)
         if not callable(apply_fn):
             return
+        if isinstance(rec.module, node.Adapter):
+            rec.module.plane = self.plane(rec.manifest.agentPreset)
+            needs = self._persisted.get(rec.manifest.id, {}).get("requires", [])
+            if not isinstance(needs, list) or not all(isinstance(k, str) for k in needs):
+                rec.loadError = "插件依赖清单无效。"
+                rec.enabled = False
+                return
+            if needs and not all(k in rec.module.plane.services for k in needs):
+                rec.waitingFor = tuple(needs)
+                rec.loadError = "依赖服务不可用：" + ", ".join(needs)
+                rec.enabled = False
+                return
         root_ctx = getattr(self._state, "ctx", None)
         if root_ctx is None or not hasattr(root_ctx, "fork"):
             return
@@ -564,11 +611,39 @@ class PluginRegistry:
                     self._deactivate_record(rec)
                     rec.enabled = False
                     rec.loadError = "Cordis 插件进程已停止，可重新启用。"
+                    if any(p.closed for p in worker.dependencies.values()):
+                        rec.waitingFor = tuple(worker.dependencies)
+                        rec.loadError = "依赖服务不可用：" + ", ".join(worker.dependencies)
 
-    def prompt_sections(self):
+    def _restore_dependents(self):
         self._reap()
-        return [text for rec in self._records.values()
-                if rec.scope and isinstance(rec.module, node.Adapter) for text in rec.module.worker.sections]
+        while True:
+            restored = False
+            for rec in self._records.values():
+                if not rec.waitingFor:
+                    continue
+                saved = self._persisted.get(rec.manifest.id, {})
+                if not saved.get("enabled", True) or not isinstance(rec.module, node.Adapter):
+                    continue
+                if not all(k in rec.module.plane.services for k in rec.waitingFor):
+                    continue
+                rec.enabled, rec.loadError, rec.waitingFor = True, None, ()
+                self._activate_record(rec)
+                restored |= rec.scope is not None
+            if not restored:
+                break
+
+    def prompt_sections(self, session=None):
+        self._reap()
+        result = []
+        for rec in self._records.values():
+            if rec.scope and isinstance(rec.module, node.Adapter):
+                if not rec.manifest.agentPreset or rec.module.plane.accepts(session):
+                    result.extend(rec.module.worker.sections)
+        for plane in self._visible_planes(session):
+            for name, worker in plane.skills.items():
+                result.append(f"Skill {name} (use skill with this name): {worker.skills[name]}")
+        return result
 
     def list(self) -> list[dict[str, Any]]:
         self._reap()
@@ -594,6 +669,8 @@ class PluginRegistry:
                 self._state = state
             entry = self._persisted.setdefault(plugin_id, {})
             entry["enabled"] = rec.enabled
+            if rec.waitingFor:
+                rec.loadError, rec.waitingFor = None, ()
             self._write_state()
             if rec.enabled:
                 rec.loadError = None
@@ -602,20 +679,22 @@ class PluginRegistry:
                 self._activate_record(rec)
             else:
                 self._deactivate_record(rec)
+            self._restore_dependents()
         return rec.to_wire()
 
     async def configure(self, key, patch):
+        self._reap()
         rec = self._records[key]
         if not self._state or not rec.enabled or rec.manifest.backendEntry != node.ENTRY:
             return self.update_config(key, patch, state=self._state)
         config = {**rec.config, **patch}
-        candidate = await node.prepare(rec.directory, config)
+        candidate = await node.prepare(rec.directory, config, rec.module.plane)
         try:
-            if not rec.enabled:
+            if not rec.enabled or rec.module.worker.closed:
                 raise ValueError("原插件已停止，请先重新启用。")
-            candidate.check(self._state.registry, rec.module.worker)
+            candidate.check(rec.module.plane.registry, rec.module.worker)
             old = self._persisted.get(key, {})
-            self._persisted[key] = {**old, "config": config}
+            self._persisted[key] = {**old, "config": config, "requires": list(candidate.dependencies)}
             try:
                 self._write_state()
             except OSError:
@@ -625,6 +704,7 @@ class PluginRegistry:
             rec.module.worker = candidate
             rec.config = config
             self._activate_record(rec)
+            self._restore_dependents()
             return rec.to_wire()
         except BaseException:
             candidate.close()
@@ -738,6 +818,7 @@ class PluginRegistry:
         if rec.directory.resolve().parent != self.plugins_dir.resolve():
             return False
         self._deactivate_record(rec)
+        self._reap()
         if rec.module and not isinstance(rec.module, node.Adapter):
             sys.modules.pop(rec.module.__name__, None)
         try:
@@ -774,10 +855,16 @@ class PluginRegistry:
         self._records[key] = rec
         return rec.to_wire()
 
-    async def install(self, source_path, config):
+    async def install(self, source_path, config, preset=""):
+        if preset:
+            self._state.presets.get(preset)
+            if not re.fullmatch(r"[a-zA-Z0-9_-]+", preset):
+                raise ValueError("无效的预设 ID。")
         raw_input = source_path.strip()
         for adapter in CATALOG.values():
             if raw_input == adapter.package:
+                if preset:
+                    raise ValueError("内置连接器使用宿主作用域。")
                 return self.install_connector(adapter.id, config)
         if not raw_input or re.match(r"^(?:https?://|ssh://|git@|github:)", raw_input, re.I):
             raise ValueError("请选择已下载的可信本地插件目录。")
@@ -789,6 +876,8 @@ class PluginRegistry:
             stage = Path(scratch)
             if (src / MANIFEST_FILENAME).is_file():
                 manifest = PluginManifest.from_dict(json.loads((src / MANIFEST_FILENAME).read_text(encoding="utf8")))
+                if preset or manifest.agentPreset:
+                    raise ValueError("预设安装仅支持 Cordis 包目录。")
                 staged = stage / _safe_dir_name(manifest.id)
                 await asyncio.to_thread(shutil.copytree, src, staged, ignore=shutil.ignore_patterns("__pycache__"))
             elif (src / "package.json").is_file():
@@ -797,9 +886,18 @@ class PluginRegistry:
                     raise ValueError("package.json 必须是对象。")
                 for adapter in CATALOG.values():
                     if adapter.package == pkg.get("name"):
+                        if preset:
+                            raise ValueError("内置连接器使用宿主作用域。")
                         return self.install_connector(adapter.id, config)
                 manifest = await asyncio.to_thread(convert_official_dsh_plugin, src, stage)
                 staged = stage / manifest.id
+                if preset:
+                    if manifest.backendEntry != node.ENTRY:
+                        raise ValueError("缺少可运行的 Cordis 入口。")
+                    manifest.agentPreset = preset
+                    manifest.id += "--" + preset
+                    (staged / MANIFEST_FILENAME).write_text(json.dumps(manifest.to_dict()), encoding="utf8")
+                    staged = staged.rename(stage / manifest.id)
             else:
                 raise ValueError("插件目录中需要 package.json 或 dsh-plugin.json。")
             pid = manifest.id
@@ -813,13 +911,16 @@ class PluginRegistry:
             if manifest.backendEntry:
                 self._load_python_entry(rec)
                 if self._state and isinstance(rec.module, node.Adapter):
-                    rec.module.worker = await node.prepare(dest, cfg)
+                    rec.module.worker = await node.prepare(dest, cfg, rec.module.plane)
                 self._activate_record(rec)
             if rec.loadError:
                 raise ValueError(rec.loadError)
             self._persisted[pid] = dict(enabled=True, config=cfg)
+            if isinstance(rec.module, node.Adapter) and rec.module.worker:
+                self._persisted[pid]["requires"] = list(rec.module.worker.dependencies)
             self._write_state()
             self._records[pid] = rec
+            self._restore_dependents()
             return rec.to_wire()
         except BaseException:
             self._deactivate_record(rec)

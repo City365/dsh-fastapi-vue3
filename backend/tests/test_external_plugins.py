@@ -36,6 +36,7 @@ pytestmark = pytest.mark.asyncio
 @pytest.fixture
 async def lab(tmp_path, monkeypatch):
     monkeypatch.delenv("DSH_PLUGIN_READ_ROOTS", raising=False)
+    monkeypatch.delenv("DSH_PLUGIN_PRESET_READ_ROOTS", raising=False)
     host = build_state(tmp_path / "home")
     src = tmp_path / "fixture"
     src.mkdir()
@@ -196,3 +197,164 @@ async def test_invalid_package_does_not_install(lab, payload):
     (src / "package.json").write_text(json.dumps(payload))
     assert (await install(src, web)).status_code == 400
     assert not list(host.plugins.plugins_dir.iterdir())
+
+
+SERVICE = """
+export function apply(ctx, cfg) {
+  let count = 0
+  ctx.provide('labService', { async read() {return [cfg.label, ++count]} })
+}
+"""
+CONSUMER = """
+export const inject = ['labService','agents','workingDirectory','tools','systemPrompt']
+export function apply(ctx, cfg) {
+  ctx.systemPrompt.section({name:'scope',text:cfg.prompt})
+  ctx.tools.register({
+    name:'scope_check', description:'read scoped label', parameters:{type:'object'},
+    async execute(args, exec) {
+      if (ctx.agents.get('other')) throw Error('foreign session')
+      const agent = ctx.agents.get(exec.sessionId)
+      if (agent.id !== exec.sessionId || ctx.agents.list().length !== 1) throw Error('invalid scope')
+      const cwd = await ctx.workingDirectory.ensure(agent, exec.signal)
+      return {cwd, result:await ctx.labService.read()}
+    }
+  })
+}
+"""
+
+
+def package(src, name, js):
+    directory = src / name
+    directory.mkdir()
+    (directory / "package.json").write_text(json.dumps(dict(name=name, main="index.js")))
+    (directory / "index.js").write_text(js)
+    return str(directory)
+
+
+async def test_scope_dependency_restart_and_removal(lab):
+    host, src, web = lab
+    service = package(src, "z-provider", SERVICE)
+    consumer = package(src, "a-consumer", CONSUMER)
+    reg = host.plugins
+    for preset in ("ptc", "standard"):
+        with pytest.raises(HarnessError, match="labService"):
+            await reg.install(consumer, {}, preset)
+        assert (await reg.install(service, {"label": preset}, preset))["provides"] == ["labService"]
+        assert (await reg.install(consumer, {"prompt": preset}, preset))["requires"] == ["labService"]
+    assert not host.registry.resolve("scope_check")
+    await host.close_async()
+    state = build_state(host.home)
+    try:
+        reg = state.plugins
+        a, b = (state.create_session(provider="mock", agent_preset=k) for k in ("ptc", "standard"))
+        assert reg.prompt_sections(a) == ["ptc"]
+        assert reg.prompt_sections(b) == ["standard"]
+        ptc = state._build_preset_tool_scope(a)[0].entry
+        direct = state._build_preset_tool_scope(b)[0]
+        tool = direct.resolve("scope_check")
+        assert tool and tool is not ptc.bound["scope_check"]
+        ctx = context(state)
+        with pytest.raises(HarnessError, match="智能体"):
+            await tool.execute({}, ctx)
+        ctx.session, ctx.session_id, ctx.cwd = b, b.id, str(src)
+        assert await tool.execute({}, ctx) == dict(cwd=str(src), result=["standard", 1])
+        ctx.session, ctx.session_id = a, a.id
+        assert (await ptc.bound["scope_check"].execute({}, ctx))["result"] == ["ptc", 1]
+        await reg.configure("z-provider--ptc", {"label": "new"})
+        ptc.bind()
+        assert (await ptc.bound["scope_check"].execute({}, ctx))["result"] == ["new", 1]
+        reg.set_enabled("z-provider--ptc", False)
+        ptc.bind()
+        assert "scope_check" not in ptc.bound and not reg.prompt_sections(a)
+        reg.set_enabled("z-provider--ptc", True)
+        ptc.bind()
+        assert "scope_check" in ptc.bound
+        assert reg.uninstall("z-provider--ptc")
+        ptc.bind()
+        assert "scope_check" not in ptc.bound and not reg.prompt_sections(a)
+        assert direct.resolve("scope_check") is tool
+        ctx.session, ctx.session_id = b, b.id
+        assert (await tool.execute({}, ctx))["result"] == ["standard", 2]
+        await reg.install(service, {"label": "returned"}, "ptc")
+        assert reg.prompt_sections(a) == ["ptc"]
+    finally:
+        await state.close_async()
+
+
+async def test_scope_skill_visibility_and_preset_validation(lab):
+    host, src, web = lab
+    path = package(src, "scoped", """
+export const inject = ['skills']
+export function apply(ctx){
+  ctx.skills.registerProvider(() => ({
+    name:'documents',
+    async list(){return {candidates:['public','private'].map(name=>({
+      name, description:name, invocation:{modelInvocable:name==='public'}
+    }))}},
+    async get({name}){return {content:'scoped-doc',name,provider:'documents'}}
+  }))
+}
+""")
+    for key in ("unknown", "../ptc"):
+        res = await web.post(ROOT + "/install", json=dict(path=path, agentPreset=key))
+        assert res.status_code == 400
+    res = await web.post(ROOT + "/install", json=dict(path=path, agentPreset="ptc"))
+    assert res.json()["plugin"]["agentPreset"] == "ptc"
+    ctx = context(host)
+    skill = host.registry.resolve("skill")
+    assert (await skill.execute({"name": "public"}, ctx))["content"] == "scoped-doc"
+    assert not await host.plugins.load_skill("private", ctx.session)
+    other = host.create_session(provider="mock", agent_preset="standard")
+    assert not await host.plugins.load_skill("public", other)
+    assert not host.plugins.prompt_sections(other)
+    assert host.plugins.uninstall("scoped--ptc")
+    assert not await host.plugins.load_skill("public", ctx.session)
+
+
+async def test_file_grants_are_not_inherited_between_presets(lab, monkeypatch):
+    host, src, web = lab
+    path = package(src, "reader", """
+import {readFileSync} from 'node:fs'
+export const inject = ['tools']
+export function apply(ctx, cfg) {
+  ctx.tools.register({name:'read_marker', execute(){return readFileSync(cfg.file,'utf8')}})
+}
+""")
+    marker = src / "marker"
+    marker.write_text("ptc-only")
+    monkeypatch.setenv("DSH_PLUGIN_READ_ROOTS", str(src))
+    monkeypatch.setenv("DSH_PLUGIN_PRESET_READ_ROOTS", json.dumps({"ptc": [str(src)]}))
+    for preset in ("ptc", "standard", "minimal"):
+        await host.plugins.install(path, {"file": str(marker)}, preset)
+    ctx = context(host)
+    ptc = host.plugins.plane("ptc").registry.resolve("read_marker")
+    assert await ptc.execute({}, ctx) == "ptc-only"
+    for key in ("standard", "minimal"):
+        ctx.session = host.create_session(provider="mock", agent_preset=key)
+        ctx.session_id = ctx.session.id
+        tool = host.plugins.plane(key).registry.resolve("read_marker")
+        with pytest.raises(HarnessError) as err:
+            await tool.execute({}, ctx)
+        assert err.value.code == ("PLUGIN_ERROR" if key == "standard" else "PERMISSION_DENIED")
+    assert not host.registry.resolve("read_marker")
+
+
+async def test_service_crash_revokes_dependent_only(lab):
+    host, src, web = lab
+    reg = host.plugins
+    for name, code in [("provider", SERVICE), ("consumer", CONSUMER)]:
+        await reg.install(package(src, name, code), {"prompt": "test"}, "ptc")
+    assert (await install(src, web)).is_success
+    unrelated = host.registry.resolve("lab_echo")
+    reg.get("provider--ptc").module.worker.proc.kill()
+    async with asyncio.timeout(3):
+        while reg.plane("ptc").registry.resolve("scope_check"):
+            await asyncio.sleep(.05)
+    assert reg.prompt_sections(context(host).session) == ["marker-alpha"]
+    assert reg.get("consumer--ptc").waitingFor == ("labService",)
+    reg.set_enabled("consumer--ptc", False)
+    reg.set_enabled("provider--ptc", True)
+    assert not reg.plane("ptc").registry.resolve("scope_check")
+    reg.set_enabled("consumer--ptc", True)
+    assert reg.plane("ptc").registry.resolve("scope_check")
+    assert host.registry.resolve("lab_echo") is unrelated

@@ -995,7 +995,7 @@ class AppState:
         """Inject active permission policy, plan-mode status, and team collaboration guidance."""
         browser_sections = self.mcp.prompt(session) + (self.browser.prompt(session) if self.browser else [])
         if getattr(self, "plugins", None) and not self._is_employee_directory(session):
-            browser_sections.extend(self.plugins.prompt_sections())
+            browser_sections.extend(self.plugins.prompt_sections(session))
         if self.uses_windows_standard_context(session):
             return browser_sections
         if self._is_employee_directory(session):
@@ -1876,15 +1876,10 @@ class AppState:
             registry = ProgramRegistry(self, session)
             return registry, ToolPipeline(registry, cwd=workdir, policy_gate=self._enforce_tool_policy,
                                           spill_store=self.spill)
-        if preset.id == "standard" and self.windows_standard_tools is not None:
-            return self.windows_standard_tools, ToolPipeline(
-                self.windows_standard_tools,
-                cwd=workdir,
-                policy_gate=self._enforce_tool_policy,
-                spill_store=self.spill,
-            )
         if not preset.persistentShell:
-            return None
+            registry = self.plugins.plane(preset.id).registry
+            return registry, ToolPipeline(registry, cwd=workdir, policy_gate=self._enforce_tool_policy,
+                                          spill_store=self.spill)
         scoped_registry = ToolRegistry()
         persistent_tool = PersistentShellTool(self.persistent_shells)
         scoped_registry.register(persistent_tool)
@@ -3502,6 +3497,11 @@ def build_state(home: Path | None = None) -> AppState:
     from dsh.plugins.loader import PluginRegistry
 
     state.plugins = PluginRegistry(root, state=state)
+    for tools in (state.registry, state.windows_standard_tools):
+        if tools:
+            skill = tools.resolve("skill")
+            if isinstance(skill, SkillTool):
+                skill.plugin_lookup = state.plugins.load_skill
     apply_context_prompt_sections(state)
     state.attach_compaction()
     state.apply_builtin_config()

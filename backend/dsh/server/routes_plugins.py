@@ -37,6 +37,7 @@ class UpdatePluginConfigRequest(BaseModel):
 
 
 class InstallPluginRequest(BaseModel):
+    agentPreset: str = ''
     path: str
     config: dict[str, Any] = Field(default_factory=dict)
 
@@ -47,6 +48,7 @@ async def list_plugins(request: Request) -> dict[str, Any]:
     return {
         "plugins": reg.list(),
         "pluginsDir": str(reg.plugins_dir),
+        "agentPresets": [p["id"] for p in request.app.state.dsh.presets.to_catalog_agents()],
     }
 
 
@@ -387,7 +389,7 @@ async def install_plugin(body: InstallPluginRequest, request: Request) -> Any:
     reg = _registry(request)
     try:
         async with reg.mutations:
-            installed = await reg.install(body.path, body.config)
+            installed = await reg.install(body.path, body.config, body.agentPreset)
     except (HarnessError, ValueError) as err:
         return JSONResponse(status_code=400, content={"error": {"code": "INVALID_PLUGIN", "message": str(err)}})
     except Exception as err:

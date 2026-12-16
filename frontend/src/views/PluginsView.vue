@@ -186,6 +186,7 @@ const testingId = ref<string | null>(null)
 const installModalOpen = ref(false)
 const installMode = ref<'package' | 'mcp'>('package')
 const installSpec = ref('')
+const installScope = ref('')
 const installConfig = ref('')
 const editing = ref('')
 const draftPlugin = ref('')
@@ -336,6 +337,7 @@ function toggleExperimental(id: string): void {
 
 async function toggleExternalPlugin(pluginId: string): Promise<void> {
   const updated = await pluginHost.toggleEnabled(pluginId)
+  await pluginHost.load(true)
   if (updated?.loadError) showToast(updated.loadError)
   else if (updated) {
     showToast(updated.enabled ? `已启用 ${updated.name}` : `已停用 ${updated.name}`)
@@ -373,6 +375,7 @@ function openInstallModal(mode: 'package' | 'mcp' = 'package'): void {
   addMenuOpen.value = false
   installMode.value = mode
   installSpec.value = ''
+  installScope.value = ''
   installConfig.value = ''
   draftId.value = ''
   draftName.value = ''
@@ -412,7 +415,7 @@ async function submitInstall(): Promise<void> {
     }
     savingInstall.value = true
     try {
-      const installed = await pluginHost.installLocal(spec, parseConfig(installConfig.value))
+      const installed = await pluginHost.installLocal(spec, parseConfig(installConfig.value), installScope.value)
       installModalOpen.value = false
       showToast(
         installed.metadataOnly
@@ -1072,6 +1075,11 @@ onBeforeUnmount(() => {
                       <span class="pm-ver-tag">v{{ ext.version }}</span>
                       <span class="pm-adapted-tag">{{ ext.metadataOnly ? '仅元数据' : ext.loadError ? '异常' : !ext.enabled ? '已停用' : ext.runtime === 'cordis' ? 'Cordis 运行中' : '本地插件' }}</span>
                     </span>
+                    <span v-if="ext.runtime === 'cordis'" class="pm-row-desc">
+                      {{ ext.agentPreset ? '智能体预设 · ' + ext.agentPreset : '全局' }}
+                      <template v-if="ext.provides?.length"> · 提供 {{ ext.provides.join('、') }}</template>
+                      <template v-if="ext.requires?.length"> · 依赖 {{ ext.requires.join('、') }}</template>
+                    </span>
                     <span class="pm-row-desc">{{ ext.description || ext.directory }}</span>
                     <span v-if="ext.loadError" role="alert" class="pm-err">{{ ext.loadError }}</span>
                     <template v-if="editing === ext.id">
@@ -1385,6 +1393,13 @@ onBeforeUnmount(() => {
                 class="pm-cfg-input pm-mono"
                 placeholder="例如 D:/plugins/my-plugin"
               />
+            </label>
+            <label class="pm-cfg-field">
+              <span class="pm-cfg-label">安装范围（仅 Cordis 支持预设隔离）</span>
+              <select v-model="installScope" class="pm-cfg-input" aria-label="插件安装范围">
+                <option value="">全局</option>
+                <option v-for="preset in pluginHost.agentPresets" :key="preset" :value="preset">{{ preset }}</option>
+              </select>
             </label>
             <label class="pm-cfg-field">
               <span class="pm-cfg-label">初始配置 JSON（可选）</span>
