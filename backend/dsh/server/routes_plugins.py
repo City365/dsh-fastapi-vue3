@@ -38,6 +38,7 @@ class UpdatePluginConfigRequest(BaseModel):
 
 class InstallPluginRequest(BaseModel):
     path: str
+    config: dict[str, Any] = Field(default_factory=dict)
 
 
 @router.get("")
@@ -365,7 +366,8 @@ async def _settle(request, key):
 async def install_connector(key: str, body: UpdatePluginConfigRequest, request: Request):
     reg = _registry(request)
     try:
-        plugin = reg.install_connector(key, body.config)
+        async with reg.mutations:
+            plugin = reg.install_connector(key, body.config)
     except (ValueError, HarnessError) as exc:
         return JSONResponse(status_code=400, content={"error": {"message": str(exc)}})
     await _settle(request, key)
@@ -375,7 +377,8 @@ async def install_connector(key: str, body: UpdatePluginConfigRequest, request: 
 @router.post("/reload")
 async def reload_plugins(request: Request) -> dict[str, Any]:
     reg = _registry(request)
-    reg.reload()
+    async with reg.mutations:
+        reg.reload()
     return {"plugins": reg.list(), "pluginsDir": str(reg.plugins_dir)}
 
 
@@ -383,8 +386,9 @@ async def reload_plugins(request: Request) -> dict[str, Any]:
 async def install_plugin(body: InstallPluginRequest, request: Request) -> Any:
     reg = _registry(request)
     try:
-        installed = reg.install_local(body.path)
-    except ValueError as err:
+        async with reg.mutations:
+            installed = await reg.install(body.path, body.config)
+    except (HarnessError, ValueError) as err:
         return JSONResponse(status_code=400, content={"error": {"code": "INVALID_PLUGIN", "message": str(err)}})
     except Exception as err:
         return JSONResponse(status_code=500, content={"error": {"code": "INSTALL_FAILED", "message": str(err)}})
@@ -409,7 +413,8 @@ async def set_plugin_enabled(plugin_id: str, body: TogglePluginRequest, request:
     reg = _registry(request)
     state = request.app.state.dsh
     try:
-        updated = reg.set_enabled(plugin_id, body.enabled, state=state)
+        async with reg.mutations:
+            updated = reg.set_enabled(plugin_id, body.enabled, state=state)
     except KeyError:
         return JSONResponse(status_code=404, content={"error": {"code": "PLUGIN_NOT_FOUND", "message": f'plugin "{plugin_id}" not found'}})
     await _settle(request, plugin_id)
@@ -421,10 +426,11 @@ async def update_plugin_config(plugin_id: str, body: UpdatePluginConfigRequest, 
     reg = _registry(request)
     state = request.app.state.dsh
     try:
-        updated = reg.update_config(plugin_id, body.config, state=state)
+        async with reg.mutations:
+            updated = await reg.configure(plugin_id, body.config)
     except KeyError:
         return JSONResponse(status_code=404, content={"error": {"code": "PLUGIN_NOT_FOUND", "message": f'plugin "{plugin_id}" not found'}})
-    except HarnessError as exc:
+    except (ValueError, HarnessError) as exc:
         return JSONResponse(status_code=400, content={"error": {"message": str(exc)}})
     await _settle(request, plugin_id)
     return {
@@ -437,7 +443,8 @@ async def update_plugin_config(plugin_id: str, body: UpdatePluginConfigRequest, 
 @router.delete("/{plugin_id}")
 async def uninstall_plugin(plugin_id: str, request: Request) -> Any:
     reg = _registry(request)
-    ok = reg.uninstall(plugin_id)
+    async with reg.mutations:
+        ok = reg.uninstall(plugin_id)
     if not ok:
         return JSONResponse(
             status_code=400,

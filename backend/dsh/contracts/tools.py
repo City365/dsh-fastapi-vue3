@@ -167,6 +167,7 @@ class ToolRunContext:
     cwd: str = ""
     root_call_id: str = ""
     deferred_contexts: list[UserMessage] = field(default_factory=list)
+    rendered_content: list[ContentBlock] | None = None
     concludes_turn: bool = False
     sandbox_policy: Any = None
     permissions: Any = None

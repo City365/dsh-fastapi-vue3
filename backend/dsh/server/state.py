@@ -994,6 +994,8 @@ class AppState:
     def _session_dynamic_prompt_sections(self, session: Session) -> list[str]:
         """Inject active permission policy, plan-mode status, and team collaboration guidance."""
         browser_sections = self.mcp.prompt(session) + (self.browser.prompt(session) if self.browser else [])
+        if getattr(self, "plugins", None) and not self._is_employee_directory(session):
+            browser_sections.extend(self.plugins.prompt_sections())
         if self.uses_windows_standard_context(session):
             return browser_sections
         if self._is_employee_directory(session):

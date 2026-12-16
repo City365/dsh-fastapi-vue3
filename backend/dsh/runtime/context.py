@@ -151,7 +151,7 @@ class Context:
                 res = cleanup()
                 if inspect.isawaitable(res):
                     await res
-            except Exception:  # noqa: BLE001 - teardown isolates each effect
+            except (Exception, SystemExit, asyncio.CancelledError):  # noqa: BLE001 - teardown isolates each effect
                 _LOG.exception("effect cleanup failed (%s)", label)
         self._effects.clear()
 
@@ -198,7 +198,7 @@ class Context:
                     asyncio.get_running_loop().create_task(res)
                 except RuntimeError:
                     pass
-        except Exception:  # noqa: BLE001 - teardown isolates each effect
+        except (Exception, SystemExit, asyncio.CancelledError):  # noqa: BLE001 - teardown isolates each effect
             _LOG.exception("effect cleanup failed (%s)", label)
 
     # -- service DI -------------------------------------------------------

@@ -33,6 +33,9 @@ export interface PluginSidebarContribution {
 
 export interface InstalledPluginRecord {
   connectorId?: string
+  runtime?: string
+  runtimeStatus?: string
+  metadataOnly?: boolean
   id: string
   name: string
   version: string
@@ -164,11 +167,11 @@ export const usePluginHostStore = defineStore('pluginHost', () => {
     return plugins.value
   }
 
-  async function installLocal(path: string): Promise<InstalledPluginRecord> {
+  async function installLocal(path: string, config: Record<string, unknown> = {}): Promise<InstalledPluginRecord> {
     const res = await fetch(`${API_BASE}/plugins/install`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ path }),
+      body: JSON.stringify({ path, config }),
     })
     const body = (await res.json()) as {
       plugin?: InstalledPluginRecord

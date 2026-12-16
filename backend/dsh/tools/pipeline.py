@@ -281,7 +281,7 @@ class ToolPipeline:
             return failure_result(error.message, name=type(error).__name__, code=error.code)
 
         try:
-            content = tool.render(parsed, value)
+            content = exec_ctx.rendered_content or tool.render(parsed, value)
         except ToolOutputError as error:
             return failure_result(error.message, name=type(error).__name__, code=error.code)
         except Exception as error:  # noqa: BLE001 - a broken render is an output violation

@@ -18,6 +18,8 @@ inside ``<home>/plugins/<id>/``.
 
 from __future__ import annotations
 
+import asyncio
+import html
 import importlib.util
 import inspect
 import json
@@ -26,11 +28,14 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, FastAPI
+
+from . import node
 
 logger = logging.getLogger("dsh.plugins")
 
@@ -110,8 +115,10 @@ class PluginManifest:
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any], *, default_origin: str = "local") -> "PluginManifest":
+        if not isinstance(raw, dict):
+            raise ValueError("插件清单必须是对象。")
         pid = str(raw.get("id") or "").strip()
-        if not pid:
+        if not pid or pid in (".", "..") or "/" in pid or chr(92) in pid:
             raise ValueError("Plugin manifest missing required field 'id'")
         return cls(
             id=pid,
@@ -159,7 +166,7 @@ class PluginRecord:
     @property
     def backend_loaded(self) -> bool:
         """True when a declared Python backend entry has been imported cleanly."""
-        if self.directory is None and self.manifest.id in CATALOG:
+        if self.manifest.backendEntry == node.ENTRY or (self.directory is None and self.manifest.id in CATALOG):
             return self.scope is not None
         return bool(self.manifest.backendEntry) and self.module is not None and self.loadError is None
 
@@ -185,6 +192,8 @@ class PluginRecord:
             "directory": str(self.directory) if self.directory else None,
             "loadError": self.loadError,
             "metadataOnly": self.metadata_only,
+            "runtime": "cordis" if self.manifest.backendEntry == node.ENTRY else (
+                "metadata" if self.metadata_only else "python" if self.directory else "builtin"),
             "loaded": self.runtime_status == "loaded",
             "backendLoaded": self.backend_loaded,
             "runtimeStatus": self.runtime_status,
@@ -287,6 +296,7 @@ class PluginRegistry:
         self.plugins_dir = self.home / "plugins"
         self.state_path = self.home / STATE_FILENAME
         self._state: Any = state
+        self.mutations = asyncio.Lock()
         self._records: dict[str, PluginRecord] = {}
         self._persisted: dict[str, dict[str, Any]] = self._read_state()
         self.reload()
@@ -308,9 +318,11 @@ class PluginRegistry:
             return {}
         try:
             raw = json.loads(self.state_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeError, json.JSONDecodeError):
             return {}
-        return raw if isinstance(raw, dict) else {}
+        if not isinstance(raw, dict):
+            return {}
+        return {k: v for k, v in raw.items() if isinstance(v, dict) and isinstance(v.get("config", {}), dict)}
 
     def _write_state(self) -> None:
         self.home.mkdir(parents=True, exist_ok=True)
@@ -374,7 +386,7 @@ class PluginRegistry:
         # 2. User / Agent / Converted plugins under `<home>/plugins/<id>/dsh-plugin.json`
         if self.plugins_dir.is_dir():
             for child in sorted(self.plugins_dir.iterdir()):
-                if not child.is_dir():
+                if not child.is_dir() or child.resolve().parent != self.plugins_dir.resolve():
                     continue
                 manifest_file = child / MANIFEST_FILENAME
                 if not manifest_file.is_file():
@@ -393,7 +405,7 @@ class PluginRegistry:
                 if not manifest.iconSvg and (child / "icon.svg").is_file():
                     try:
                         manifest.iconSvg = (child / "icon.svg").read_text(encoding="utf-8").strip()
-                    except OSError:
+                    except (OSError, UnicodeError):
                         pass
 
                 saved = self._persisted.get(manifest.id, {})
@@ -433,6 +445,9 @@ class PluginRegistry:
     def _load_python_entry(self, rec: PluginRecord) -> None:
         if rec.directory is None:
             return
+        if rec.manifest.backendEntry == node.ENTRY:
+            rec.module = node.Adapter(rec.directory)
+            return
         entry_path = (rec.directory / rec.manifest.backendEntry).resolve()
         if not entry_path.is_file() or rec.directory.resolve() not in entry_path.parents:
             rec.loadError = f"backend entry not found: {rec.manifest.backendEntry}"
@@ -465,8 +480,9 @@ class PluginRegistry:
             router = getattr(module, "router", None)
             if isinstance(router, APIRouter):
                 self._attach_router(rec, router)
-        except Exception as err:
-            rec.loadError = str(err)
+        except (Exception, SystemExit) as err:
+            sys.modules.pop(mod_name, None)
+            rec.loadError = str(err) or type(err).__name__
             rec.enabled = False
             rec.module = None
             rec.router = None
@@ -490,6 +506,8 @@ class PluginRegistry:
         try:
             params = list(inspect.signature(apply_fn).parameters.values())
             arity = len(params)
+            if inspect.iscoroutinefunction(apply_fn):
+                raise ValueError("Python apply 必须同步注册插件贡献")
             if arity >= 3:
                 result = apply_fn(scope, self._state, dict(rec.config))
             elif arity == 2:
@@ -504,7 +522,7 @@ class PluginRegistry:
                 self._attach_router(rec, result)
             elif isinstance(result, dict) and isinstance(result.get("router"), APIRouter):
                 self._attach_router(rec, result["router"])
-        except Exception as err:
+        except (Exception, SystemExit) as err:
             scope.dispose()
             rec.scope = None
             rec.loadError = f"plugin apply failed: {err}"
@@ -538,13 +556,29 @@ class PluginRegistry:
             if rec.enabled and rec.loadError is None and rec.sub_app is not None
         ]
 
+    def _reap(self):
+        for rec in list(self._records.values()):
+            if rec.scope and isinstance(rec.module, node.Adapter):
+                worker = rec.module.worker
+                if worker.closed or worker.proc.poll() is not None:
+                    self._deactivate_record(rec)
+                    rec.enabled = False
+                    rec.loadError = "Cordis 插件进程已停止，可重新启用。"
+
+    def prompt_sections(self):
+        self._reap()
+        return [text for rec in self._records.values()
+                if rec.scope and isinstance(rec.module, node.Adapter) for text in rec.module.worker.sections]
+
     def list(self) -> list[dict[str, Any]]:
+        self._reap()
         return [rec.to_wire() for rec in self._records.values()]
 
     def get(self, plugin_id: str) -> PluginRecord | None:
         return self._records.get(plugin_id)
 
     def set_enabled(self, plugin_id: str, enabled: bool, *, state: Any = None) -> dict[str, Any]:
+        self._reap()
         rec = self._records.get(plugin_id)
         if rec is None:
             raise KeyError(plugin_id)
@@ -569,6 +603,32 @@ class PluginRegistry:
             else:
                 self._deactivate_record(rec)
         return rec.to_wire()
+
+    async def configure(self, key, patch):
+        rec = self._records[key]
+        if not self._state or not rec.enabled or rec.manifest.backendEntry != node.ENTRY:
+            return self.update_config(key, patch, state=self._state)
+        config = {**rec.config, **patch}
+        candidate = await node.prepare(rec.directory, config)
+        try:
+            if not rec.enabled:
+                raise ValueError("原插件已停止，请先重新启用。")
+            candidate.check(self._state.registry, rec.module.worker)
+            old = self._persisted.get(key, {})
+            self._persisted[key] = {**old, "config": config}
+            try:
+                self._write_state()
+            except OSError:
+                self._persisted[key] = old
+                raise
+            self._deactivate_record(rec)
+            rec.module.worker = candidate
+            rec.config = config
+            self._activate_record(rec)
+            return rec.to_wire()
+        except BaseException:
+            candidate.close()
+            raise
 
     def update_config(
         self, plugin_id: str, patch: dict[str, Any], *, state: Any = None
@@ -599,11 +659,18 @@ class PluginRegistry:
                 self._state = state
             if rec.directory is None and plugin_id in CATALOG:
                 CATALOG[plugin_id].server({**rec.config, **patch})
-            rec.config = {**rec.config, **patch}
+            previous = rec.config
+            was_enabled = rec.enabled
+            rec.config = {**previous, **patch}
+            self._apply_live_config(rec)
+            if was_enabled and rec.loadError and rec.directory and rec.module:
+                reason = rec.loadError
+                rec.config, rec.enabled, rec.loadError = previous, True, None
+                self._apply_live_config(rec)
+                raise ValueError(reason)
             entry = self._persisted.setdefault(plugin_id, {})
             entry["config"] = rec.config
             self._write_state()
-            self._apply_live_config(rec)
         return rec.to_wire()
 
     def _apply_live_config(self, rec: PluginRecord) -> None:
@@ -625,6 +692,8 @@ class PluginRegistry:
         if callable(on_update):
             try:
                 params = list(inspect.signature(on_update).parameters.values())
+                if inspect.iscoroutinefunction(on_update):
+                    raise ValueError("Python 配置更新钩子必须同步执行")
                 if len(params) >= 2:
                     on_update(self._state, dict(rec.config))
                 else:
@@ -633,7 +702,7 @@ class PluginRegistry:
                 rec.configApplied = True
                 rec.requiresReload = False
                 return
-            except Exception as err:
+            except (Exception, SystemExit) as err:
                 rec.loadError = f"plugin config update failed: {err}"
                 rec.configApplied = False
                 rec.requiresReload = True
@@ -666,11 +735,22 @@ class PluginRegistry:
             return True
         if rec is None or rec.directory is None:
             return False
+        if rec.directory.resolve().parent != self.plugins_dir.resolve():
+            return False
         self._deactivate_record(rec)
-        shutil.rmtree(rec.directory, ignore_errors=True)
+        if rec.module and not isinstance(rec.module, node.Adapter):
+            sys.modules.pop(rec.module.__name__, None)
+        try:
+            shutil.rmtree(rec.directory)
+        except OSError:
+            rec.enabled = False
+            rec.loadError = "插件文件清理失败，请重试。"
+            self._persisted.setdefault(plugin_id, {})["enabled"] = False
+            self._write_state()
+            return False
+        self._records.pop(plugin_id)
         self._persisted.pop(plugin_id, None)
         self._write_state()
-        self.reload()
         return True
 
     def install_connector(self, key, config):
@@ -694,50 +774,65 @@ class PluginRegistry:
         self._records[key] = rec
         return rec.to_wire()
 
-    def install_local(self, source_path: str) -> dict[str, Any]:
-        """Install a native ``dsh-plugin.json`` plugin OR import metadata from a local official Node/Cordis plugin directory."""
+    async def install(self, source_path, config):
         raw_input = source_path.strip()
         for adapter in CATALOG.values():
             if raw_input == adapter.package:
-                return self.install_connector(adapter.id, {})
-        if not raw_input:
-            raise ValueError("请输入本地插件目录路径。")
-        if re.match(r"^(?:https?://|ssh://|git@|github:)", raw_input, re.IGNORECASE):
-            raise ValueError("当前仅支持安装本地插件目录路径，暂不支持直接从远程 URL 或 GitHub 地址安装。")
+                return self.install_connector(adapter.id, config)
+        if not raw_input or re.match(r"^(?:https?://|ssh://|git@|github:)", raw_input, re.I):
+            raise ValueError("请选择已下载的可信本地插件目录。")
         src = Path(raw_input).expanduser().resolve()
-        if not src.is_dir():
-            raise ValueError(f"本地插件目录不存在（仅支持本地目录路径，不支持 npm 包名或远程地址）：{src}")
-
-        if (src / MANIFEST_FILENAME).is_file():
-            raw = json.loads((src / MANIFEST_FILENAME).read_text(encoding="utf-8"))
-            manifest = PluginManifest.from_dict(raw, default_origin="local")
-            dest = self.plugins_dir / _safe_dir_name(manifest.id)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            if dest.exists():
+        if not src.is_dir() or src == self.plugins_dir.resolve() or src in self.plugins_dir.resolve().parents:
+            raise ValueError("本地插件目录不存在或包含宿主插件目录。")
+        self.plugins_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=self.home, prefix=".install-") as scratch:
+            stage = Path(scratch)
+            if (src / MANIFEST_FILENAME).is_file():
+                manifest = PluginManifest.from_dict(json.loads((src / MANIFEST_FILENAME).read_text(encoding="utf8")))
+                staged = stage / _safe_dir_name(manifest.id)
+                await asyncio.to_thread(shutil.copytree, src, staged, ignore=shutil.ignore_patterns("__pycache__"))
+            elif (src / "package.json").is_file():
+                pkg = json.loads((src / "package.json").read_text(encoding="utf8"))
+                if not isinstance(pkg, dict):
+                    raise ValueError("package.json 必须是对象。")
+                for adapter in CATALOG.values():
+                    if adapter.package == pkg.get("name"):
+                        return self.install_connector(adapter.id, config)
+                manifest = await asyncio.to_thread(convert_official_dsh_plugin, src, stage)
+                staged = stage / manifest.id
+            else:
+                raise ValueError("插件目录中需要 package.json 或 dsh-plugin.json。")
+            pid = manifest.id
+            dest = self.plugins_dir / staged.name
+            if dest.exists() or pid in self._records or pid in CATALOG:
+                raise ValueError("同名插件或目录已存在，请先卸载旧版本。")
+            staged.rename(dest)
+        cfg = {**manifest.defaultConfig, **config}
+        rec = PluginRecord(manifest=manifest, directory=dest, config=cfg, appliedConfig=dict(cfg))
+        try:
+            if manifest.backendEntry:
+                self._load_python_entry(rec)
+                if self._state and isinstance(rec.module, node.Adapter):
+                    rec.module.worker = await node.prepare(dest, cfg)
+                self._activate_record(rec)
+            if rec.loadError:
+                raise ValueError(rec.loadError)
+            self._persisted[pid] = dict(enabled=True, config=cfg)
+            self._write_state()
+            self._records[pid] = rec
+            return rec.to_wire()
+        except BaseException:
+            self._deactivate_record(rec)
+            self._persisted.pop(pid, None)
+            if rec.module and not isinstance(rec.module, node.Adapter):
+                sys.modules.pop(rec.module.__name__, None)
+            if dest.resolve().parent == self.plugins_dir.resolve():
                 shutil.rmtree(dest)
-            shutil.copytree(src, dest)
-            self.reload()
-            rec = self._records.get(manifest.id)
-            if rec is None:
-                raise RuntimeError("插件安装后未能加载")
-            return rec.to_wire()
+            raise
 
-        if (src / "package.json").is_file():
-            pkg = json.loads((src / "package.json").read_text(encoding="utf-8"))
-            for adapter in CATALOG.values():
-                if adapter.package == pkg.get("name"):
-                    return self.install_connector(adapter.id, {})
-            converted = convert_official_dsh_plugin(src, self.plugins_dir)
-            self.reload()
-            rec = self._records.get(converted.id)
-            if rec is None:
-                raise RuntimeError("转换后的插件未能加载")
-            return rec.to_wire()
-
-        raise ValueError(
-            "目录中未找到 dsh-plugin.json（原生插件）或 package.json（官方 DSH 插件）。"
-        )
-
+    def install_local(self, source_path: str) -> dict[str, Any]:
+        """Blocking entry for scripts. HTTP callers use install()."""
+        return asyncio.run(self.install(source_path, {}))
 
 def _safe_dir_name(plugin_id: str) -> str:
     return re.sub(r"[^a-zA-Z0-9._-]+", "-", plugin_id.strip().lstrip("@")).strip("-") or "plugin"
@@ -748,6 +843,8 @@ def convert_official_dsh_plugin(source_dir: Path, plugins_root: Path) -> PluginM
     pkg = json.loads((source_dir / "package.json").read_text(encoding="utf-8"))
     raw_name = str(pkg.get("name") or source_dir.name)
     plugin_id = _safe_dir_name(raw_name.split("/")[-1])
+    if plugin_id in (".", ".."):
+        raise ValueError("无效的插件包名。")
     version = str(pkg.get("version") or "0.1.0")
     author_raw = pkg.get("author")
     author = author_raw.get("name", "") if isinstance(author_raw, dict) else str(author_raw or "")
@@ -779,9 +876,12 @@ def convert_official_dsh_plugin(source_dir: Path, plugins_root: Path) -> PluginM
 
     dest = plugins_root / plugin_id
     dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.exists():
-        shutil.rmtree(dest)
-    dest.mkdir(parents=True, exist_ok=True)
+    dest.mkdir(parents=True, exist_ok=False)
+    if node.bundle(source_dir, dest, pkg):
+        manifest = PluginManifest(id=plugin_id, name=display_name, version=version, author=author,
+                                  description=description, origin="converted", backendEntry=node.ENTRY)
+        (dest / MANIFEST_FILENAME).write_text(json.dumps(manifest.to_dict()), encoding="utf8")
+        return manifest
 
     # Generate a read-only metadata preview page; original Node/Cordis JS entrypoints are not executed in Python.
     ui_html = f"""<!doctype html>
@@ -789,7 +889,7 @@ def convert_official_dsh_plugin(source_dir: Path, plugins_root: Path) -> PluginM
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>{display_name}</title>
+  <title>{html.escape(display_name)}</title>
   <style>
     body {{ margin: 0; padding: 24px 28px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif; color: #111827; background: #f9fafb; }}
     .card {{ background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 18px 20px; max-width: 820px; }}
@@ -802,9 +902,9 @@ def convert_official_dsh_plugin(source_dir: Path, plugins_root: Path) -> PluginM
 </head>
 <body>
   <div class="card">
-    <h1>{display_name} <span class="badge">v{version} · 仅导入元数据</span></h1>
+    <h1>{html.escape(display_name)} <span class="badge">v{html.escape(version)} · 仅导入元数据</span></h1>
     <div class="notice">当前仅导入了官方插件的元数据与预览页，原始 Node/Cordis JS 入口未在 Python 运行时中加载。如需启用后端路由或工具能力，请在插件目录补充 <code>backendEntry</code>（Python 入口）。</div>
-    <p>{description or "已从官方 DSH 插件目录导入元数据与预览页。"}</p>
+    <p>{html.escape(description) or "已从官方 DSH 插件目录导入元数据与预览页。"}</p>
     <pre id="meta">正在读取当前会话信息…</pre>
   </div>
   <script>
@@ -812,12 +912,11 @@ def convert_official_dsh_plugin(source_dir: Path, plugins_root: Path) -> PluginM
     const sid = params.get('sessionId') || '';
     document.getElementById('meta').textContent = JSON.stringify({{
       pluginId: {json.dumps(plugin_id)},
-      sourcePackage: {json.dumps(raw_name)},
-      version: {json.dumps(version)},
+      sourcePackage: {json.dumps(raw_name).replace("<", chr(92)+"u003c")},
+      version: {json.dumps(version).replace("<", chr(92)+"u003c")},
       runtimeStatus: "metadata_only",
       metadataOnly: true,
       sessionId: sid || '(全局视图)',
-      pluginDir: {json.dumps(str(dest))},
     }}, null, 2);
   </script>
 </body>

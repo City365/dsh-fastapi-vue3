@@ -17,6 +17,7 @@ import {
   type McpTransport,
   type SkillRecord,
 } from '@/api/phase6'
+import { request } from '@/api/http'
 import ConnectorPlugins from '@/components/ConnectorPlugins.vue'
 import McpAccount from '@/components/McpAccount.vue'
 import { useMcpStatus } from '@/utils/useMcpStatus'
@@ -185,6 +186,32 @@ const testingId = ref<string | null>(null)
 const installModalOpen = ref(false)
 const installMode = ref<'package' | 'mcp'>('package')
 const installSpec = ref('')
+const installConfig = ref('')
+const editing = ref('')
+const draftPlugin = ref('')
+const editError = ref('')
+const savingPlugin = ref(false)
+
+function parseConfig(text: string): Record<string, unknown> {
+  const config = JSON.parse(text.trim() || '{}')
+  if (!config || typeof config !== 'object' || Array.isArray(config)) throw Error('配置必须是 JSON 对象。')
+  return config
+}
+
+async function savePlugin(id: string) {
+  savingPlugin.value = true
+  editError.value = ''
+  try {
+    const result = await request<{applied: boolean}>('/plugins/' + encodeURIComponent(id) + '/config',
+      { method: 'PUT', body: { config: parseConfig(draftPlugin.value) } })
+    await pluginHost.load(true)
+    editing.value = ''
+    showToast(result.applied ? '配置已保存' : '配置已保存，重新加载插件后生效')
+  } catch (e) {
+    editError.value = e instanceof Error ? e.message : '配置更新失败'
+  } finally { savingPlugin.value = false }
+}
+
 const draftId = ref('')
 const draftName = ref('')
 const draftTransport = ref<McpTransport>('stdio')
@@ -309,14 +336,21 @@ function toggleExperimental(id: string): void {
 
 async function toggleExternalPlugin(pluginId: string): Promise<void> {
   const updated = await pluginHost.toggleEnabled(pluginId)
-  if (updated) {
+  if (updated?.loadError) showToast(updated.loadError)
+  else if (updated) {
     showToast(updated.enabled ? `已启用 ${updated.name}` : `已停用 ${updated.name}`)
   }
 }
 
 async function removeExternalPlugin(pluginId: string, name: string): Promise<void> {
   const ok = await pluginHost.uninstall(pluginId)
-  if (ok) showToast(`已卸载 ${name}`)
+  if (ok) {
+    if (editing.value === pluginId) editing.value = ''
+    showToast(`已卸载 ${name}`)
+  } else {
+    await pluginHost.load(true)
+    showToast('卸载失败，请检查插件状态后重试')
+  }
 }
 
 async function refreshAll(): Promise<void> {
@@ -326,7 +360,7 @@ async function refreshAll(): Promise<void> {
       listMcpServers(),
       listSkills(activeWorkspace.value?.rootPath),
       catalogStore.load(true),
-      pluginHost.reload(),
+      pluginHost.load(true),
     ])
     mcpServers.value = mcpList
     skills.value = skillList
@@ -339,6 +373,7 @@ function openInstallModal(mode: 'package' | 'mcp' = 'package'): void {
   addMenuOpen.value = false
   installMode.value = mode
   installSpec.value = ''
+  installConfig.value = ''
   draftId.value = ''
   draftName.value = ''
   draftTransport.value = 'stdio'
@@ -377,11 +412,11 @@ async function submitInstall(): Promise<void> {
     }
     savingInstall.value = true
     try {
-      const installed = await pluginHost.installLocal(spec)
+      const installed = await pluginHost.installLocal(spec, parseConfig(installConfig.value))
       installModalOpen.value = false
       showToast(
-        installed.origin === 'converted'
-          ? `已自动转换并加载官方 DSH 插件：${installed.name}`
+        installed.metadataOnly
+          ? `仅导入插件信息，未执行入口：${installed.name}`
           : `已安装并加载插件：${installed.name}`,
       )
     } catch (err) {
@@ -1035,9 +1070,21 @@ onBeforeUnmount(() => {
                     <span class="pm-row-head">
                       <span class="pm-row-title">{{ ext.name }}</span>
                       <span class="pm-ver-tag">v{{ ext.version }}</span>
-                      <span class="pm-adapted-tag">{{ ext.origin === 'converted' ? '已转换' : '本地插件' }}</span>
+                      <span class="pm-adapted-tag">{{ ext.metadataOnly ? '仅元数据' : ext.loadError ? '异常' : !ext.enabled ? '已停用' : ext.runtime === 'cordis' ? 'Cordis 运行中' : '本地插件' }}</span>
                     </span>
                     <span class="pm-row-desc">{{ ext.description || ext.directory }}</span>
+                    <span v-if="ext.loadError" role="alert" class="pm-err">{{ ext.loadError }}</span>
+                    <template v-if="editing === ext.id">
+                      <textarea v-model="draftPlugin" rows="5" class="pm-cfg-input pm-mono" aria-label="插件配置 JSON" />
+                      <span v-if="editError" class="pm-err" role="alert">{{ editError }}</span>
+                      <span>
+                        <button class="pm-btn-outline" :disabled="savingPlugin" @click="savePlugin(ext.id)">保存配置</button>
+                        <button class="pm-btn-outline" @click="editing = ''">取消</button>
+                      </span>
+                    </template>
+                    <span v-else-if="!ext.metadataOnly">
+                      <button class="pm-btn-outline" @click="editing = ext.id; draftPlugin = JSON.stringify(ext.config, null, 2); editError = ''">配置插件</button>
+                    </span>
                   </span>
                 </div>
                 <button
@@ -1329,7 +1376,7 @@ onBeforeUnmount(() => {
           </div>
 
           <template v-if="installMode === 'package'">
-            <p class="pm-modal-hint">输入含 dsh-plugin.json 或 package.json 的本地插件目录。</p>
+            <p class="pm-modal-hint">只安装可信插件。Python 入口在宿主内运行，兼容的 Cordis 入口由独立 Node 进程运行。</p>
             <label class="pm-cfg-field">
               <span class="pm-cfg-label">本地目录路径</span>
               <input
@@ -1338,6 +1385,10 @@ onBeforeUnmount(() => {
                 class="pm-cfg-input pm-mono"
                 placeholder="例如 D:/plugins/my-plugin"
               />
+            </label>
+            <label class="pm-cfg-field">
+              <span class="pm-cfg-label">初始配置 JSON（可选）</span>
+              <textarea v-model="installConfig" rows="3" class="pm-cfg-input pm-mono" placeholder="{}" />
             </label>
           </template>
 
