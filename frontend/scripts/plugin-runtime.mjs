@@ -1,4 +1,6 @@
 // One trusted local package per process. Cordis owns plugin activation and cleanup.
+import * as channel from './plugin-channel.mjs'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { Context } from '@deepseek-ai/cordis'
 import { createInterface } from 'node:readline'
 import { pathToFileURL } from 'node:url'
@@ -9,22 +11,24 @@ const sections = new Map()
 const write = process.stdout.write.bind(process.stdout)
 console.log = console.info = console.debug = console.error
 let controller, current, ready = false
-let activeAgent, sequence = 0
-const pending = new Map()
+const calls = new AsyncLocalStorage()
+channel.connect(reply)
 const exportsByName = new Map()
 const providers = new Map()
 const skills = new Map()
 
 function checkAgent(agent) {
+  const activeAgent = calls.getStore()?.agent
   if (!activeAgent || agent !== activeAgent) throw Error('Agent outside current call')
   return activeAgent.session.cwd
 }
 root.provide('agents', {
-  get(id) { return activeAgent?.id === id ? activeAgent : undefined },
-  list() { return activeAgent ? [activeAgent] : [] },
+  get(id) { const agent = calls.getStore()?.agent; return agent?.id === id ? agent : undefined },
+  list() { const agent = calls.getStore()?.agent; return agent ? [agent] : [] },
 })
 root.provide('workingDirectory', {
   get(session) {
+    const activeAgent = calls.getStore()?.agent
     if (!activeAgent || activeAgent.session !== session) throw Error('Session outside current call')
     return checkAgent(activeAgent)
   },
@@ -41,45 +45,6 @@ root.provide('skills', {
     if (item) return item.provider.get(item.candidate, { signal: options.signal })
   },
 })
-
-// Callbacks are capabilities for one request only. Never retain a listener in a
-// different process after that request returns.
-const callbacks = new Map()
-let inCallback = false
-let lane = Promise.resolve()
-function rpc(payload) {
-  return new Promise((resolve, reject) => {
-    const id = ++sequence
-    reply({ rpc: { ...payload, id } })
-    pending.set(id, { resolve, reject })
-  })
-}
-
-function serviceCall(service, method, args) {
-  if (inCallback) throw Error('Reentrant service callback')
-  const call = lane.then(async () => {
-    const ids = []
-    const data = args.map((value, index) => {
-      if (typeof value !== 'function') return value
-      const id = ++sequence
-      callbacks.set(id, value)
-      ids.push([index, id])
-      return null
-    })
-    try { return await rpc({ service, method, args:data, callbacks:ids }) }
-    finally { for (const [, id] of ids) callbacks.delete(id) }
-  })
-  lane = call.catch(() => {})
-  return call
-}
-
-async function invokeCallback(msg) {
-  const fn = callbacks.get(msg.callback)
-  if (!fn || inCallback) throw Error('Callback unavailable')
-  inCallback = true
-  try { return await fn(...msg.args) ?? null }
-  finally { inCallback = false }
-}
 
 function register(table, item) {
   if (ready || !item?.name || table.has(item.name)) throw Error('Invalid or duplicate plugin registration')
@@ -152,18 +117,6 @@ async function mountTree(bundle, overrides) {
   throw Error('Missing or cyclic dependency: ' + mounted.filter(x => x.fiber.state !== 2).map(x => x.path).join(', '))
 }
 
-function describeService(value) {
-  const methods = new Set()
-  for (let proto = value; proto && proto !== Object.prototype && proto !== Function.prototype;
-       proto = Object.getPrototypeOf(proto)) {
-    for (const key of Object.getOwnPropertyNames(proto)) {
-      if (['constructor','then','__proto__','prototype'].includes(key) || key.startsWith('_')) continue
-      if (typeof Object.getOwnPropertyDescriptor(proto,key)?.value === 'function') methods.add(key)
-    }
-  }
-  return [...methods]
-}
-
 async function start(config, available, composition) {
   if (Number(process.versions.node.split('.')[0]) < 25 || !process.permission ||
       process.permission.has('child') || process.permission.has('net')) throw Error('Requires Node 25+ with permissions')
@@ -181,13 +134,13 @@ async function start(config, available, composition) {
       if (['tools', 'systemPrompt', 'workingDirectory', 'agents', 'skills'].includes(name)) continue
       if (!Object.hasOwn(available, name)) throw Error('Unsupported Host service: ' + name)
       dependencies.push(name)
-      root.provide(name, Object.fromEntries(available[name].map(method =>
-        [method, (...args) => serviceCall(name, method, args)])))
+      root.provide(name, channel.remote(name, available[name]))
     }
+    await channel.bind(dependencies)
     const fiber = root.plugin(plugin, config)
     await fiber
     for (const { name, value } of fiber.provisions) {
-      const methods = describeService(value)
+      const methods = channel.methods(value)
       if (!methods.length) throw Error('Expected an object service with callable methods: ' + name)
       services[name] = methods
       exportsByName.set(name, { value, methods })
@@ -203,6 +156,7 @@ async function start(config, available, composition) {
   }
   if (!tools.size && !sections.size && !exportsByName.size && !skills.size)
     throw Error('No supported tool, service, skill or prompt contribution')
+  await channel.settle()
   ready = true
   return {
     services, dependencies,
@@ -216,22 +170,8 @@ async function start(config, available, composition) {
 
 async function invoke(msg) {
   if (msg.op === 'start') return start(msg.config, msg.available, msg.composition)
-  if (msg.op === 'service') {
-    const item = exportsByName.get(msg.service)
-    if (!item?.methods.includes(msg.method)) throw Error('Service method unavailable')
-    let open = true
-    const outstanding = []
-    for (const [index, id] of msg.callbacks ?? []) {
-      msg.args[index] = (...args) => {
-        if (!open) throw Error('Callback expired')
-        const answer = rpc({ callback:id, args })
-        outstanding.push(answer)
-        return answer
-      }
-    }
-    try { return await item.value[msg.method](...msg.args) ?? null }
-    finally { open = false; await Promise.allSettled(outstanding) }
-  }
+  if (msg.op === 'service') return channel.serve(msg, exportsByName)
+  if (msg.op === 'callback') return channel.notify(msg)
   if (msg.op === 'skill') {
     const skill = await root.skills.get(msg.name, { signal: new AbortController().signal })
     if (!skill || typeof skill.content !== 'string') throw Error('Skill unavailable')
@@ -240,23 +180,24 @@ async function invoke(msg) {
   const tool = tools.get(msg.name)
   if (!tool) throw Error('Tool unavailable')
   controller = new AbortController()
-  activeAgent = Object.freeze({ id: msg.context.sessionId, session: Object.freeze({ id: msg.context.sessionId, cwd: msg.context.cwd }) })
+  const activeAgent = Object.freeze({ id: msg.context.sessionId, session: Object.freeze({ id: msg.context.sessionId, cwd: msg.context.cwd }) })
+  const scope = {agent:activeAgent}
   let value, blocks
   try {
     const exec = { ...msg.context, agent: activeAgent, signal: controller.signal,
       definition: tool, name: msg.name, arguments: msg.args }
-    const result = await root.waterfall('tools/execute', exec, async () => {
+    const result = await calls.run(scope, () => root.waterfall('tools/execute', exec, async () => {
       const canonical = await tool.execute(msg.args, exec)
       const content = tool.output?.render?.(msg.args, canonical) ?? [
         { type: 'text', text: typeof canonical === 'string' ? canonical : JSON.stringify(canonical) },
       ]
       return { isError:false, value:canonical, content }
-    })
+    }))
     if (result?.isError) throw Error(result.error?.message || 'Tool rejected by plugin')
     if (!result || !Object.hasOwn(result, 'value')) throw Error('Plugin blocked execution')
     value = result.value
     blocks = result.content
-  } finally { activeAgent = undefined }
+  } finally { scope.agent = undefined }
   if (blocks && !blocks.every(b => b.type === 'text' && typeof b.text === 'string')) throw Error('Unsupported result format')
   return { value, blocks }
 }
@@ -269,27 +210,22 @@ function reply(obj) {
 const input = createInterface({ input: process.stdin })
 input.on('line', line => {
   const msg = JSON.parse(line)
-  if (msg.op === 'callback') {
-    invokeCallback(msg).then(result => reply({ result })).catch(err => reply({error:String(err).slice(0,500)}))
-    return
-  }
-  if (msg.op === 'response') {
-    const request = pending.get(msg.id)
-    pending.delete(msg.id)
-    if (msg.error) request?.reject(Error(msg.error))
-    else request?.resolve(msg.value)
-    return
-  }
+  if (msg.op === 'response') return channel.response(msg)
+  if (msg.op === 'disconnect') return void channel.disconnect(msg.peer)
   if (msg.op === 'stop') {
     controller?.abort()
     input.close()
     return
   }
-  current = invoke(msg).finally(() => lane).then(result => reply({ result }))
-    .catch(error => reply({ error: String(error?.message ?? error).slice(0, 500) }))
+  const task = invoke(msg)
+    .then(result => reply({ request:msg.request, result }))
+    .catch(error => reply({ request:msg.request, error:String(error?.message ?? error).slice(0,500) }))
+  if (msg.op === 'start' || msg.op === 'call') current = task
 })
 input.on('close', async () => {
   controller?.abort()
+  channel.shutdown()
+  await channel.disconnect()
   await current
   await root.fiber.dispose()
   process.exit(0)

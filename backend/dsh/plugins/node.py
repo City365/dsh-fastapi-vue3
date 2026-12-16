@@ -2,12 +2,14 @@
 import asyncio
 import json
 import os
+import queue
 import shutil
 import subprocess
-import threading
 from pathlib import Path
 
 from dsh.contracts import HarnessError, TextBlock, ToolDefinition
+
+from .channel import Channel
 
 FRONT = Path(__file__).resolve().parents[3] / "frontend"
 ENTRY = "lib/cordis-entry.mjs"
@@ -85,12 +87,11 @@ class Worker:
         self.plane = plane
         self.dependents = set()
         self.dependencies = dict(plane.services)
-        self.io_lock = threading.Lock()
         node = shutil.which("node")
         entry = (directory / ENTRY).resolve()
         if not node or not entry.is_file() or directory.resolve() not in entry.parents:
             raise ValueError("缺少 Node 或 Cordis 入口。")
-        roots = [directory.resolve(), FRONT / "node_modules"]
+        roots = [directory.resolve(), FRONT / "node_modules", FRONT / "scripts/plugin-channel.mjs"]
         if plane.preset:
             grants = json.loads(os.environ.get("DSH_PLUGIN_PRESET_READ_ROOTS", "{}"))
             paths = grants.get(plane.preset, []) if isinstance(grants, dict) else []
@@ -109,6 +110,7 @@ class Worker:
         self.closed = False
         self.disposers = []
         self.monitor = None
+        self.channel = Channel(self)
         try:
             descriptor = directory / "preset.json"
             self.composition = json.loads(descriptor.read_bytes()) if descriptor.is_file() else None
@@ -127,57 +129,19 @@ class Worker:
             self.close()
             raise
 
-    def request(self, message, timeout, *, caller=None):
-        # RPC only travels to already active providers. A single writer owns each pipe.
-        if not self.io_lock.acquire(timeout=timeout):
-            raise HarnessError("服务忙。", "PLUGIN_BUSY")
+    def request(self, message, timeout):
         try:
-            return self._exchange(message, timeout, caller)
-        finally:
-            self.io_lock.release()
-
-    def _exchange(self, message, timeout, caller=None):
-        if self.closed:
-            raise HarnessError("插件已停止。", "PLUGIN_CLOSED")
-        timer = threading.Timer(timeout, self.proc.kill)
-        timer.daemon = True
-        timer.start()
-        try:
-            while True:
-                self.proc.stdin.write(json.dumps(message, allow_nan=False).encode() + b"\n")
-                self.proc.stdin.flush()
-                line = self.proc.stdout.readline((1 << 20) + 2)
-                if not line.endswith(b"\n"):
-                    raise EOFError
-                reply = json.loads(line)
-                if "rpc" not in reply:
-                    break
-                rpc = reply["rpc"]
-                message = dict(op="response", id=rpc["id"])
-                try:
-                    if "callback" in rpc:
-                        if caller is None:
-                            raise KeyError("No active caller")
-                        # The outer request already owns the caller pipe.
-                        message["value"] = caller._exchange(
-                            dict(op="callback", callback=rpc["callback"], args=rpc["args"]), min(timeout, 5))
-                    else:
-                        provider = self.dependencies[rpc["service"]]
-                        message["value"] = provider.request(
-                            dict(op="service", service=rpc["service"], method=rpc["method"],
-                                 args=rpc["args"], callbacks=rpc.get("callbacks", [])),
-                            min(timeout, 5), caller=self)
-                except (KeyError, HarnessError) as exc:
-                    message["error"] = str(exc)[:500]
-            if "error" in reply:
-                raise HarnessError(str(reply["error"])[:500], "PLUGIN_ERROR")
-            return reply["result"]
-        except (OSError, EOFError, ValueError, KeyError, TypeError):
+            reply = self.channel.begin(message).result(timeout)
+        except TimeoutError:
             if self.proc.poll() is None:
                 self.proc.kill()
-            raise HarnessError("插件进程退出、超时或返回无效响应。", "PLUGIN_CRASH") from None
-        finally:
-            timer.cancel()
+            raise HarnessError("插件调用超时。", "PLUGIN_CRASH") from None
+        except (queue.Full, ValueError, TypeError):
+            raise HarnessError("插件消息无效或通道繁忙。", "PLUGIN_ERROR") from None
+        if "error" in reply:
+            code = "PLUGIN_CRASH" if reply.get("crash") else "PLUGIN_ERROR"
+            raise HarnessError(str(reply["error"])[:500], code)
+        return reply["result"]
 
     def check(self, registry, previous=None):
         if self.closed or self.proc.poll() is not None:
@@ -235,25 +199,16 @@ class Worker:
             dispose()
         try:
             if self.proc.poll() is None:
-                # A blocked writer must not stall the event loop during teardown.
-                if self.io_lock.locked():
-                    timer = threading.Timer(.4, self.proc.kill)
-                    timer.daemon = True
-                    timer.start()
-                else:
-                    timer = None
-                try:
-                    self.proc.stdin.write(b'{"op":"stop"}\n')
-                    self.proc.stdin.flush()
-                    self.proc.wait(timeout=.45)
-                finally:
-                    if timer:
-                        timer.cancel()
-        except (OSError, ValueError, subprocess.TimeoutExpired):
+                self.channel.send({"op": "stop"})
+                self.proc.wait(timeout=.45)
+        except (OSError, queue.Full, subprocess.TimeoutExpired):
             if self.proc.poll() is None:
                 self.proc.kill()
             self.proc.wait()
         finally:
+            self.channel.finish()
+            self.channel.reader.join(.2)
+            self.channel.writer.join(.2)
             self.proc.stdin.close()
             self.proc.stdout.close()
 
