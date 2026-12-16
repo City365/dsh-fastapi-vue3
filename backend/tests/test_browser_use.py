@@ -356,7 +356,12 @@ async def test_stagehand_act_on_existing_document_without_refresh(tmp_path, site
         task = asyncio.create_task(host.registry.resolve("stagehand_act").execute(
             {"instruction": "Click Submit once"}, ctx))
         await approve(host, ctx, task)
-        assert site[1].count("/account") == 1
-        assert sum(1 for path in site[1] if path.startswith("/sent")) == 1
+        # A completed click can precede the HTTP handler on the fixture thread.
+        # Wait for the original navigation only. Never issue a second action.
+        async with asyncio.timeout(3):
+            while not any(path.startswith("/sent") for path in site[1]):
+                await asyncio.sleep(.01)
     finally:
         await host.close_async()
+    assert site[1].count("/account") == 1
+    assert sum(1 for path in site[1] if path.startswith("/sent")) == 1
