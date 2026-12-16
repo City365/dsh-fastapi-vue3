@@ -80,7 +80,11 @@ def digest(s):
 class Records:
     def __init__(self, home, cfg):
         self.path = Path(home) / ".mcp-accounts" / digest(cfg.oauth["credentialKey"])
-        self.binding = digest(json.dumps([cfg.id, cfg.url, cfg.oauth.get("clientId"), cfg.oauth.get("scope")]))
+        binding = [cfg.id, cfg.url, cfg.oauth.get("clientId"), cfg.oauth.get("scope")]
+        if cfg.owner:
+            self.path = self.path.with_name("plugin-" + self.path.name)
+            binding.extend([cfg.owner, sorted(cfg.sessionIds) if cfg.sessionIds is not None else None])
+        self.binding = digest(json.dumps(binding))
 
     def read(self):
         if not self.path.exists():
@@ -135,7 +139,7 @@ async def fetch(url, *, optional=False, **kwargs):
             return obj
 
 
-async def discover(url):
+async def discover(url, resource_scopes=()):
     uri = urlsplit(url)
     origin = f"{uri.scheme}://{uri.netloc}"
     path = "/.well-known/oauth-protected-resource"
@@ -160,7 +164,13 @@ async def discover(url):
     check(not doc or doc.get("issuer") == issuer)
     check("S256" in doc.get("code_challenge_methods_supported", ["S256"]))
     scope = re.search(r'scope="([^"]+)"', challenge, re.I)
-    return dict(issuer=issuer, resource=resource, scope=scope[1] if scope else "",
+    # Tencent Docs publishes scopes in protected-resource metadata instead of the challenge.
+    requested = scope[1] if scope else ""
+    if not requested and resource_scopes:
+        supported = metadata.get("scopes_supported", [])
+        check(isinstance(supported, list))
+        requested = " ".join(name for name in resource_scopes if name in supported)
+    return dict(issuer=issuer, resource=resource, scope=requested,
                 authorize=safe(doc.get("authorization_endpoint", base + "/authorize")),
                 token=safe(doc.get("token_endpoint", base + "/token")),
                 register=safe(doc.get("registration_endpoint", base + "/register")),
@@ -186,6 +196,7 @@ async def exchange(meta, fields, revoke=False):
 class Account:
     def __init__(self, home, cfg):
         self.url = cfg.url
+        self.resource_scopes = cfg.resource_scopes
         self.opt = cfg.oauth
         self.records = Records(home, cfg)
         self.lock = asyncio.Lock()
@@ -227,7 +238,7 @@ class Account:
             if self.pending:
                 return self.pending["url"]
             async with asyncio.timeout(self.timeout):
-                meta = await discover(self.url)
+                meta = await discover(self.url, self.resource_scopes)
                 rec = self.records.read()
                 previous = rec.get("meta", {})
                 if self.opt.get("clientId"):

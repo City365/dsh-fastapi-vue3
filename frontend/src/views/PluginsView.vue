@@ -17,6 +17,7 @@ import {
   type McpTransport,
   type SkillRecord,
 } from '@/api/phase6'
+import ConnectorPlugins from '@/components/ConnectorPlugins.vue'
 import McpAccount from '@/components/McpAccount.vue'
 import { useMcpStatus } from '@/utils/useMcpStatus'
 import type { ContextOverviewRange, ContextPluginConfig } from '@/api/contextInsights'
@@ -130,7 +131,7 @@ const pluginHost = usePluginHostStore()
 const sessionStore = useSessionStore()
 
 const externalInstalledPlugins = computed(() =>
-  pluginHost.plugins.filter((p) => p.id !== 'dsh-context'),
+  pluginHost.plugins.filter((p) => p.id !== 'dsh-context' && !p.connectorId),
 )
 const workspaceStore = useWorkspaceStore()
 const { activeWorkspace } = storeToRefs(workspaceStore)
@@ -1062,6 +1063,7 @@ onBeforeUnmount(() => {
             </ul>
           </section>
 
+          <ConnectorPlugins />
           <section class="pm-group">
             <h2 class="pm-group-title">内置插件配置</h2>
             <ul class="pm-list">

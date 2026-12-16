@@ -52,6 +52,7 @@ export interface CredentialRecord {
 export type McpTransport = 'stdio' | 'http'
 
 export interface McpServerConfig {
+  pluginId?: string
   id: string
   name?: string
   transport: McpTransport
@@ -398,13 +399,12 @@ export async function deleteCredential(
 // ---------------------------------------------------------------------------
 
 /** List configured MCP connectors. */
-export async function listMcpServers(signal?: AbortSignal): Promise<McpServerConfig[]> {
+export async function listMcpServers(signal?: AbortSignal, plugins = false): Promise<McpServerConfig[]> {
   const res = await request<McpServerConfig[] | { servers?: McpServerConfig[] }>(
     '/mcp/servers',
     { signal },
   )
-  if (Array.isArray(res)) return res
-  return res?.servers ?? []
+  return (Array.isArray(res) ? res : res?.servers ?? []).filter(s => Boolean(s.pluginId) === plugins)
 }
 
 /** Create or update one MCP server configuration. */

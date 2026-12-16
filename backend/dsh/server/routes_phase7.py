@@ -612,6 +612,8 @@ async def upsert_mcp_server(body: dict[str, Any], request: Request) -> Any:
 @router.delete("/mcp/servers/{server_id}")
 async def delete_mcp_server(server_id: str, request: Request) -> dict[str, Any]:
     mgr = _mcp(request)
+    if any(c.id == server_id and c.owner for c in mgr.list_servers()):
+        return _err(HarnessError("请在插件页卸载连接器。", "INVALID_REQUEST"))
     removed = mgr.delete_server(server_id)
     await mgr.drain(server_id)
     return {"ok": True, "removed": removed}

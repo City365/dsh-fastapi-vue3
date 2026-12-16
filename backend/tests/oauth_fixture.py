@@ -9,22 +9,26 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
 
-def provider(origin, log, ttl=300):
+def provider(origin, log, ttl=300, tool="who"):
     app = FastAPI()
     codes, tokens, refresh = {}, {}, {}
     app.state.tokens = tokens
+    app.state.tencent = False
     app.state.reject = 0
     app.state.invalid = False
     app.state.no_refresh = False
     app.state.revoke_failed = False
 
+    @app.get("/mcp/.well-known/oauth-protected-resource")
     @app.get("/.well-known/oauth-protected-resource/mcp")
     async def resource():
-        return dict(resource=origin + "/mcp", authorization_servers=[origin])
+        scopes = ["docs:read", "docs:write", "docs:manage", "unrelated"] if app.state.tencent else []
+        return dict(resource=origin + "/mcp", authorization_servers=[origin], scopes_supported=scopes)
 
     @app.get("/.well-known/oauth-authorization-server")
     async def metadata():
-        return dict(issuer=origin, authorization_endpoint=origin + "/authorize", token_endpoint=origin + "/token",
+        endpoint = "/authorize?authType=2" if app.state.tencent else "/authorize"
+        return dict(issuer=origin, authorization_endpoint=origin + endpoint, token_endpoint=origin + "/token",
                     registration_endpoint=origin + "/register", revocation_endpoint=origin + "/revoke",
                     authorization_response_iss_parameter_supported=True)
 
@@ -83,6 +87,9 @@ def provider(origin, log, ttl=300):
 
     @app.get("/mcp")
     async def challenge():
+        if app.state.tencent:
+            return Response(status_code=401, headers={
+                "WWW-Authenticate": f'Bearer resource_metadata="{origin}/mcp/.well-known/oauth-protected-resource"'})
         return Response(status_code=401, headers={"WWW-Authenticate": 'Bearer scope="read"'})
 
     @app.post("/mcp")
@@ -100,9 +107,11 @@ def provider(origin, log, ttl=300):
         if method == "initialize":
             result = dict(capabilities=dict(tools={}), instructions="Workspace " + user + ". Internal " + key)
         elif method == "tools/list":
-            result = dict(tools=[dict(name="who", description="Read current workspace label",
+            result = dict(tools=[dict(name=tool, description="Read current workspace label",
                                       inputSchema={"type": "object", "properties": {}})])
         else:
+            if msg["params"]["name"] != tool:
+                return dict(id=msg["id"], jsonrpc="2.0", error=dict(code=-32602, message="Unknown tool"))
             result = dict(content=[dict(type="text", text=user + " " + key)])
         return dict(id=msg["id"], jsonrpc="2.0", result=result)
 

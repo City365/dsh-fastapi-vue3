@@ -2,7 +2,7 @@
 import { ref, watch } from 'vue'
 import { mcpOAuth, type McpServerConfig } from '@/api/phase6'
 
-const props = defineProps<{ server: McpServerConfig }>()
+const props = defineProps<{ server: McpServerConfig; label?: string }>()
 const busy = ref(false)
 const link = ref('')
 const message = ref('')
@@ -35,7 +35,7 @@ async function perform(action: 'begin' | 'cancel' | 'logout' | 'revoke') {
     <template v-else>
       <a v-if="link" :href="link" target="_blank" rel="noopener noreferrer">打开授权页面</a>
       <button v-else type="button" :disabled="busy || !server.enabled" @click="perform('begin')">
-        {{ server.account?.pending ? '继续授权' : server.account?.authorized ? '重新授权' : '连接账号' }}
+        {{ server.account?.pending ? '继续授权' : server.account?.authorized ? '重新授权' : label ? '连接 ' + label : '连接账号' }}
       </button>
       <button v-if="server.account?.pending" type="button" :disabled="busy" @click="perform('cancel')">取消授权</button>
       <template v-else-if="server.account?.authorized">

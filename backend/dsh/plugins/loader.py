@@ -34,6 +34,12 @@ from fastapi import APIRouter, FastAPI
 
 logger = logging.getLogger("dsh.plugins")
 
+try:
+    from .connectors import CATALOG
+except ImportError:
+    CATALOG = {}  # A distribution may omit the optional connector adapters.
+
+
 __all__ = [
     "PluginManifest",
     "PluginRecord",
@@ -153,6 +159,8 @@ class PluginRecord:
     @property
     def backend_loaded(self) -> bool:
         """True when a declared Python backend entry has been imported cleanly."""
+        if self.directory is None and self.manifest.id in CATALOG:
+            return self.scope is not None
         return bool(self.manifest.backendEntry) and self.module is not None and self.loadError is None
 
     @property
@@ -162,13 +170,14 @@ class PluginRecord:
             return "error"
         if self.metadata_only:
             return "metadata_only"
-        if not self.enabled and self.manifest.backendEntry and self.module is None:
+        if not self.enabled and self.manifest.backendEntry:
             return "disabled"
         return "loaded"
 
     def to_wire(self) -> dict[str, Any]:
         return {
             **self.manifest.to_dict(),
+            **({"connectorId": self.manifest.id} if self.directory is None and self.manifest.id in CATALOG else {}),
             "enabled": self.enabled,
             "config": self.config,
             "configApplied": self.configApplied,
@@ -311,8 +320,17 @@ class PluginRegistry:
 
     def reload(self) -> list[PluginRecord]:
         """Re-scan built-in adapted plugins and ``<home>/plugins/*/dsh-plugin.json``."""
-        self.dispose_all()
         self._persisted = self._read_state()
+        kept = {}
+        for key, rec in self._records.items():
+            saved = self._persisted.get(key, {})
+            if (key in CATALOG and rec.directory is None and isinstance(saved, dict) and saved.get("installed")
+                    and isinstance(saved.get("config", {}), dict)
+                    and not rec.loadError and rec.enabled == saved.get("enabled", True)
+                    and rec.config == {**rec.manifest.defaultConfig, **saved.get("config", {})}):
+                kept[key] = rec
+            else:
+                self._deactivate_record(rec)
         records: dict[str, PluginRecord] = {}
 
         # 1. Built-in adapted plugins (e.g., dsh-context)
@@ -338,6 +356,21 @@ class PluginRegistry:
                 config=cfg,
             )
 
+        for key, adapter in CATALOG.items():
+            saved = self._persisted.get(key, {})
+            if not isinstance(saved, dict) or not saved.get("installed"):
+                continue
+            if key in kept:
+                records[key] = kept[key]
+                continue
+            manifest = adapter.manifest()
+            config = saved.get("config")
+            rec = PluginRecord(manifest=manifest, module=adapter, directory=None,
+                               enabled=bool(saved.get("enabled", True)),
+                               config={**manifest.defaultConfig, **(config if isinstance(config, dict) else {})})
+            self._activate_record(rec)
+            records[key] = rec
+
         # 2. User / Agent / Converted plugins under `<home>/plugins/<id>/dsh-plugin.json`
         if self.plugins_dir.is_dir():
             for child in sorted(self.plugins_dir.iterdir()):
@@ -351,6 +384,9 @@ class PluginRegistry:
                     manifest = PluginManifest.from_dict(raw, default_origin="local")
                 except Exception as err:
                     logger.warning("skipping invalid plugin manifest %s: %s", manifest_file, err)
+                    continue
+
+                if manifest.id in records:
                     continue
 
                 # Load inline SVG icon from file if iconSvg is blank and icon.svg exists
@@ -561,6 +597,8 @@ class PluginRegistry:
         else:
             if state is not None and self._state is None:
                 self._state = state
+            if rec.directory is None and plugin_id in CATALOG:
+                CATALOG[plugin_id].server({**rec.config, **patch})
             rec.config = {**rec.config, **patch}
             entry = self._persisted.setdefault(plugin_id, {})
             entry["config"] = rec.config
@@ -620,6 +658,12 @@ class PluginRegistry:
 
     def uninstall(self, plugin_id: str) -> bool:
         rec = self._records.get(plugin_id)
+        if rec and rec.directory is None and plugin_id in CATALOG:
+            self._deactivate_record(rec)
+            self._records.pop(plugin_id)
+            self._persisted.pop(plugin_id, None)
+            self._write_state()
+            return True
         if rec is None or rec.directory is None:
             return False
         self._deactivate_record(rec)
@@ -629,9 +673,33 @@ class PluginRegistry:
         self.reload()
         return True
 
+    def install_connector(self, key, config):
+        if key not in CATALOG or key in self._records:
+            raise ValueError("连接器不存在或插件 ID 已占用。")
+        adapter = CATALOG[key]
+        manifest = adapter.manifest()
+        cfg = {**manifest.defaultConfig, **config}
+        adapter.server(cfg)
+        rec = PluginRecord(manifest=manifest, directory=None, module=adapter, config=cfg, enabled=True)
+        self._activate_record(rec)
+        if rec.loadError:
+            raise ValueError(rec.loadError)
+        self._persisted[key] = dict(installed=True, enabled=True, config=cfg)
+        try:
+            self._write_state()
+        except Exception:
+            self._deactivate_record(rec)
+            self._persisted.pop(key)
+            raise
+        self._records[key] = rec
+        return rec.to_wire()
+
     def install_local(self, source_path: str) -> dict[str, Any]:
         """Install a native ``dsh-plugin.json`` plugin OR import metadata from a local official Node/Cordis plugin directory."""
         raw_input = source_path.strip()
+        for adapter in CATALOG.values():
+            if raw_input == adapter.package:
+                return self.install_connector(adapter.id, {})
         if not raw_input:
             raise ValueError("请输入本地插件目录路径。")
         if re.match(r"^(?:https?://|ssh://|git@|github:)", raw_input, re.IGNORECASE):
@@ -655,6 +723,10 @@ class PluginRegistry:
             return rec.to_wire()
 
         if (src / "package.json").is_file():
+            pkg = json.loads((src / "package.json").read_text(encoding="utf-8"))
+            for adapter in CATALOG.values():
+                if adapter.package == pkg.get("name"):
+                    return self.install_connector(adapter.id, {})
             converted = convert_official_dsh_plugin(src, self.plugins_dir)
             self.reload()
             rec = self._records.get(converted.id)

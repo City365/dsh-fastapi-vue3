@@ -1,7 +1,7 @@
 import { onBeforeUnmount, onMounted, type Ref } from 'vue'
 import { listMcpServers, type McpServerConfig } from '@/api/phase6'
 
-export function useMcpStatus(servers: Ref<McpServerConfig[]>, visible = () => true) {
+export function useMcpStatus(servers: Ref<McpServerConfig[]>, visible = () => true, plugins = false) {
   let timer: number | undefined
   let pending: AbortController | undefined
 
@@ -10,7 +10,7 @@ export function useMcpStatus(servers: Ref<McpServerConfig[]>, visible = () => tr
     const current = servers.value
     pending = new AbortController()
     try {
-      const next = await listMcpServers(pending.signal)
+      const next = await listMcpServers(pending.signal, plugins)
       if (current === servers.value) servers.value = next
     } catch {
       // Keep the last known list while the host restarts.

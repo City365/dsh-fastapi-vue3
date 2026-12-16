@@ -32,6 +32,7 @@ export interface PluginSidebarContribution {
 }
 
 export interface InstalledPluginRecord {
+  connectorId?: string
   id: string
   name: string
   version: string

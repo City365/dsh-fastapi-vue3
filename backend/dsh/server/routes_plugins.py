@@ -10,7 +10,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from dsh.contracts import HarnessError
-from dsh.plugins.loader import PluginRegistry
+from dsh.plugins.loader import CATALOG, PluginRegistry
 
 __all__ = ["router"]
 
@@ -346,6 +346,32 @@ async def update_builtin_plugin_config(request: Request) -> Any:
         )
 
 
+@router.get("/connectors")
+async def connector_catalog():
+    return {"connectors": [dict(id=c.id, name=c.name, package=c.package, description=c.description,
+                                url=c.url) for c in CATALOG.values()]}
+
+
+async def _settle(request, key):
+    if key in CATALOG:
+        manager = request.app.state.dsh.mcp
+        sid = "plugin:" + key
+        await manager.drain(sid)
+        if any(c.owner == key for c in manager.list_servers()):
+            await manager.connect(sid)
+
+
+@router.post("/connectors/{key}")
+async def install_connector(key: str, body: UpdatePluginConfigRequest, request: Request):
+    reg = _registry(request)
+    try:
+        plugin = reg.install_connector(key, body.config)
+    except (ValueError, HarnessError) as exc:
+        return JSONResponse(status_code=400, content={"error": {"message": str(exc)}})
+    await _settle(request, key)
+    return {"plugin": plugin, "plugins": reg.list()}
+
+
 @router.post("/reload")
 async def reload_plugins(request: Request) -> dict[str, Any]:
     reg = _registry(request)
@@ -374,6 +400,7 @@ async def install_plugin(body: InstallPluginRequest, request: Request) -> Any:
                 "plugins": reg.list(),
             },
         )
+    await _settle(request, installed["id"])
     return {"plugin": installed, "plugins": reg.list()}
 
 
@@ -385,6 +412,7 @@ async def set_plugin_enabled(plugin_id: str, body: TogglePluginRequest, request:
         updated = reg.set_enabled(plugin_id, body.enabled, state=state)
     except KeyError:
         return JSONResponse(status_code=404, content={"error": {"code": "PLUGIN_NOT_FOUND", "message": f'plugin "{plugin_id}" not found'}})
+    await _settle(request, plugin_id)
     return {"plugin": updated}
 
 
@@ -396,6 +424,9 @@ async def update_plugin_config(plugin_id: str, body: UpdatePluginConfigRequest, 
         updated = reg.update_config(plugin_id, body.config, state=state)
     except KeyError:
         return JSONResponse(status_code=404, content={"error": {"code": "PLUGIN_NOT_FOUND", "message": f'plugin "{plugin_id}" not found'}})
+    except HarnessError as exc:
+        return JSONResponse(status_code=400, content={"error": {"message": str(exc)}})
+    await _settle(request, plugin_id)
     return {
         "plugin": updated,
         "applied": bool(updated.get("configApplied", True)),
@@ -412,6 +443,7 @@ async def uninstall_plugin(plugin_id: str, request: Request) -> Any:
             status_code=400,
             content={"error": {"code": "CANNOT_UNINSTALL", "message": f'plugin "{plugin_id}" cannot be uninstalled or was not found'}},
         )
+    await _settle(request, plugin_id)
     return {"ok": True, "plugins": reg.list()}
 
 

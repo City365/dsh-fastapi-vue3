@@ -48,3 +48,21 @@
 - 若使用已有凭据，在管理 API 指定 `expandTemplates: true`，可在 command、args、cwd、env 值、url、headers 值中引用 `${credential:REF}`。仅向可信服务提供所需的引用。配置保持模板原文，缺失值时等待凭据，管理凭据变更后只重启引用值已变化的连接。手填明文的静态字段仍保存在原配置中。
 
 回归见 `backend/tests/test_mcp_oauth.py`。测试服务 `oauth_fixture.py` 用于受控的 PKCE、令牌轮换、拒绝授权与撤销场景，不配置生产账号。
+
+## 内置连接器插件
+
+对照本机 DSH 0.2.3-alpha.3 的三个 connector 包和 Web 授权测试。插件按需安装，共用宿主的 OAuth、工具调用和资源管理。插件页的「内置连接器」独立于实验性「连接器」标签。
+
+| 插件 | 包名 | 默认资源端点 | 公开工具前缀 |
+| --- | --- | --- | --- |
+| Notion | @deepseek-ai/dsh-notion | https://mcp.notion.com/mcp | `mcp__notion__` |
+| Linear | @deepseek-ai/dsh-linear | https://mcp.linear.app/mcp | `mcp__linear__` |
+| 腾讯文档 | @deepseek-ai/dsh-tencent-docs | https://docs.qq.com/openapi/mcp | `mcp__tencent-docs__` |
+
+1. 在插件页展开连接器，确认可用会话和工具加载方式，再点击安装。也可以通过添加插件输入表中的完整包名或原版插件目录。宿主使用内置 Python 适配器，不执行外部包代码。
+2. 在账号区点击连接并打开授权页面。未授权前只向有权限的会话提供连接指引。腾讯文档保留授权端点的查询参数，在挑战未指定 scope 时从资源元数据选择声明的 docs:read、docs:write 和 docs:manage。请在授权页核对服务商、账号和权限。
+3. 默认按需加载。智能体用 `mcp__服务名__load_tools` 加载当前目录中的原始工具名。腾讯文档的服务名带连字符，程序调用请用方括号。实际工具和读写权限由服务端及账号决定。
+4. 停用或卸载会取消待处理授权、关闭连接、移除工具和指引，保留本地授权。恢复相同服务地址、插件和会话范围时可复用授权。更改会话范围后要求重新授权。需要清除授权时，先在插件中退出登录或选择服务商支持的撤销操作。
+5. 同一宿主每个内置插件注册一个账号。选择「所有允许 MCP 的会话」会共享该账号。多账号请使用不同的普通连接器名称、凭据键和互不重叠的会话范围。普通连接器无法直接接管已卸载插件的凭据。
+
+插件安装记录归插件管理器所有，不写入普通 MCP 服务列表文件。配置接口支持 url、toolLoading 和 sessionIds，插件与普通服务名称或凭据键冲突时拒绝加载。测试见 `backend/tests/test_connector_plugins.py`。上游回环夹具验证授权和工具发现，项目的专用测试服务另外实现工具调用。两者均不代表生产工作区已授权。
