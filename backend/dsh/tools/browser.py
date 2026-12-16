@@ -209,8 +209,7 @@ class BrowserProvider:
 
     def check(self, ctx):
         sid = ctx.session_id
-        message = next((e.data for e in reversed(ctx.session.events) if e.type == "user/message"), None) if ctx.session else None
-        if (self.disposed or not sid or not message or sid != ctx.session.id or message.source.kind != "user"
+        if (self.disposed or not sid or not ctx.session or sid != ctx.session.id or not ctx.session.has_direct_input()
                 or self.host._sessions.get(sid) is not ctx.session
                 or not self.host._is_tool_allowed_by_preset(ctx.session, "mcp__" + self.name + "__browser")[0]
                 or self.host._is_subagent_session(sid) or self.host._is_employee_directory(ctx.session)

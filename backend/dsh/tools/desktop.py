@@ -222,8 +222,7 @@ class DesktopTool(ToolDefinition):
         sid = ctx.session_id
         require(ctx.session and sid and sid == ctx.session.id and not ctx.signal.is_set())
         require(not self.host._is_subagent_session(sid) and not self.host._is_employee_directory(ctx.session))
-        message = next((e.data for e in reversed(ctx.session.events) if e.type == "user/message"), None)
-        require(message and message.source.kind == "user")
+        require(ctx.session.has_direct_input())
         method, params = args["method"], args.get("params", {})
         if method == "getCapabilities":
             methods = self.parameters["properties"]["method"]["enum"]

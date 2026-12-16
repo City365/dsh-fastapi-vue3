@@ -404,10 +404,11 @@ function selectMention(item: { kind: 'file' | 'session'; label: string; value: s
   const pos = textarea.value?.selectionStart ?? draft.value.length
   const before = draft.value.slice(0, match.start)
   const after = draft.value.slice(pos)
-  draft.value = `${before}@${item.value} ${after}`
+  const value = item.kind === 'file' && /\s/u.test(item.value) ? `"${item.value}"` : item.value
+  draft.value = `${before}@${value} ${after}`
   void nextTick(() => {
     if (textarea.value) {
-      const nextPos = before.length + item.value.length + 2
+      const nextPos = before.length + value.length + 2
       textarea.value.focus()
       textarea.value.setSelectionRange(nextPos, nextPos)
     }

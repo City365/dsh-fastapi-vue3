@@ -48,6 +48,14 @@ BLANK_MESSAGE_MESSAGE = "message text must contain visible characters"
 """Refusal text for a whitespace-only prompt, matching ``hasPromptContent``."""
 
 
+@router.get("/sessions/{session_id}/references")
+async def list_references(session_id: str, request: Request):
+    from dsh.context.session_reference import candidates
+
+    host = state_of(request)
+    return candidates(host, host.session(session_id))
+
+
 @router.post(
     "/sessions/{session_id}/messages",
     response_model=schemas.MessageAcceptedResponse,

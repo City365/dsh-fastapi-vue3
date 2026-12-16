@@ -8,6 +8,7 @@
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { getFileTree, type FileTreeNode } from '@/api/workspace'
+import { request } from '@/api/http'
 import Icon from '@/components/common/Icon.vue'
 
 export interface MentionItem {
@@ -35,7 +36,6 @@ const rowRefs = ref<HTMLElement[]>([])
 const loading = ref(false)
 const errorText = ref<string | null>(null)
 const files = ref<MentionItem[]>([])
-const loadedSessionId = ref<string | null>(null)
 
 function flattenTree(nodes: FileTreeNode[], out: MentionItem[] = []): MentionItem[] {
   for (const node of nodes) {
@@ -58,27 +58,34 @@ function flattenTree(nodes: FileTreeNode[], out: MentionItem[] = []): MentionIte
   return out
 }
 
-async function fetchWorkspaceFiles(force = false): Promise<void> {
+let fetchVersion = 0
+
+async function fetchWorkspaceFiles(): Promise<void> {
+  const version = ++fetchVersion
   const sid = props.sessionId
   if (!sid) {
     files.value = []
-    loadedSessionId.value = null
     errorText.value = null
     return
   }
-  if (!force && loadedSessionId.value === sid && files.value.length > 0) {
-    return
-  }
+  files.value = []
   loading.value = true
   errorText.value = null
   try {
-    const res = await getFileTree(sid, undefined, 4)
-    files.value = flattenTree(res.entries ?? [])
-    loadedSessionId.value = sid
+    const [tree, references] = await Promise.allSettled([
+      getFileTree(sid, undefined, 4),
+      request<{ label: string; value: string }[]>(`/sessions/${encodeURIComponent(sid)}/references`),
+    ])
+    if (version !== fetchVersion || sid !== props.sessionId) return
+    if (tree.status === 'rejected' && references.status === 'rejected') throw tree.reason
+    const sessions: MentionItem[] = references.status === 'fulfilled'
+      ? references.value.map(item => ({ ...item, kind: 'session', dirHint: '历史会话' })) : []
+    files.value = [...sessions, ...flattenTree(tree.status === 'fulfilled' ? tree.value.entries : [])]
   } catch (error) {
+    if (version !== fetchVersion) return
     errorText.value = error instanceof Error ? error.message : '加载工作区文件列表失败'
   } finally {
-    loading.value = false
+    if (version === fetchVersion) loading.value = false
   }
 }
 
@@ -86,7 +93,11 @@ watch(
   () => [props.open, props.sessionId] as const,
   ([isOpen]) => {
     if (isOpen) {
-      void fetchWorkspaceFiles(false)
+      void fetchWorkspaceFiles()
+    } else {
+      ++fetchVersion
+      files.value = []
+      loading.value = false
     }
   },
   { immediate: true },
@@ -97,12 +108,12 @@ const normalizedQuery = computed(() => props.query.trim().replace(/^@+/, '').toL
 const filteredItems = computed<MentionItem[]>(() => {
   const q = normalizedQuery.value
   const list = files.value
-  if (q === '') return list.slice(0, 40)
+  if (q === '') return list.slice(0, 90)
 
   const scored: Array<{ item: MentionItem; score: number }> = []
   for (const item of list) {
     const labelLower = item.label.toLowerCase()
-    const pathLower = item.value.toLowerCase()
+    const pathLower = item.kind === 'session' ? labelLower : item.value.toLowerCase()
     if (labelLower === q || pathLower === q) {
       scored.push({ item, score: 0 })
     } else if (labelLower.startsWith(q)) {
@@ -177,10 +188,10 @@ defineExpose({
     ref="cardEl"
     class="mention-palette"
     role="listbox"
-    aria-label="引用工作区文件"
+    aria-label="引用工作区文件或会话"
   >
     <div class="mention-palette__header">
-      <span class="mention-palette__title">引用工作区文件</span>
+      <span class="mention-palette__title">引用工作区文件或会话</span>
       <span class="mention-palette__hint">↑↓ 选择 · Enter 插入 · Esc 关闭</span>
     </div>
 
@@ -195,13 +206,13 @@ defineExpose({
 
     <div v-else-if="errorText" class="mention-palette__error">
       <span class="mention-palette__error-text">{{ errorText }}</span>
-      <button type="button" class="mention-palette__retry" @click="fetchWorkspaceFiles(true)">
+      <button type="button" class="mention-palette__retry" @click="fetchWorkspaceFiles()">
         重试
       </button>
     </div>
 
     <div v-else-if="filteredItems.length === 0" class="mention-palette__status">
-      未找到与 “@{{ normalizedQuery }}” 匹配的工作区文件
+      未找到与 “@{{ normalizedQuery }}” 匹配的工作区文件或会话
     </div>
 
     <div v-else class="mention-palette__viewport">

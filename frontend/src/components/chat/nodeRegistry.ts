@@ -172,13 +172,13 @@ export function resolveNode(event: SessionEvent, lookup: NodeLookup): NodeDescri
     case 'user/message': {
       const message = event.data as unknown as UserMessage
       const source = message.source as { kind?: string; compactionId?: string; round?: number }
-      if (source?.kind === 'ptc-mode' || source?.kind === 'tool-jobs' || source?.kind === 'goal' || source?.kind === 'subagent-settled' || source?.kind === 'runtime-context' || source?.kind === 'time-context' || source?.kind === 'skill-catalog') {
+      if (source?.kind === 'agent-instructions' || source?.kind === 'session-reference' || source?.kind === 'ptc-mode' || source?.kind === 'tool-jobs' || source?.kind === 'goal' || source?.kind === 'subagent-settled' || source?.kind === 'runtime-context' || source?.kind === 'time-context' || source?.kind === 'skill-catalog') {
         return {
           kind: 'context-injection',
           component: NODE_COMPONENTS['context-injection'],
           key,
           props: {
-            title: source.kind === 'ptc-mode' ? 'PTC 运行环境' : source.kind === 'tool-jobs' ? '后台任务通知' : source.kind === 'goal' ? `自动推进 · 第 ${source.round} 轮`
+            title: source.kind === 'agent-instructions' ? '工作区指令' : source.kind === 'session-reference' ? '引用会话快照' : source.kind === 'ptc-mode' ? 'PTC 运行环境' : source.kind === 'tool-jobs' ? '后台任务通知' : source.kind === 'goal' ? `自动推进 · 第 ${source.round} 轮`
               : source.kind === 'subagent-settled' ? '子智能体通知' : '注入上下文',
             content: message.content,
             producer: source.kind,

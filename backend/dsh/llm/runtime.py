@@ -87,6 +87,7 @@ def _normalize_failure(error: BaseException, signal: Any) -> FinishChunk:
             status=details.get("status"),
             providerRetryAfterMs=details.get("providerRetryAfterMs"),
             requestId=details.get("requestId"),
+            offloadImages=details.get("offloadImages"),
         )
     else:
         failure = LlmFailure(message=str(error) or error.__class__.__name__, code="LLM_ERROR")

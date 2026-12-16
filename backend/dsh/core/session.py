@@ -83,7 +83,7 @@ from dsh.contracts.events import (
 )
 from dsh.contracts.llm import ToolHistory
 from dsh.contracts.messages import Message, extract_text_content
-from dsh.core.surface import SurfaceFold, derive_event_message, validate_event_data
+from dsh.core.surface import SurfaceFold, validate_event_data
 from dsh.core.tool_history import ToolHistoryProjection
 
 _LOG = logging.getLogger(__name__)
@@ -487,13 +487,26 @@ class Session:
                 return event
         return None
 
+    def has_direct_input(self) -> bool:
+        """Only passive context may intervene between a human and an interactive tool."""
+        for event in reversed(self._log):
+            if event.type == "turn/end":
+                return False
+            if event.type != "user/message":
+                continue
+            kind = event.data.source.kind
+            if kind not in ("agent-instructions", "session-reference", "runtime-context", "time-context",
+                            "skill-catalog", "ptc-mode", "compact-checkpoint"):
+                return kind == "user"
+        return False
+
     def derive_event_message(self, event: BaseModel) -> Message | None:
         """Project one event into the message it derives to.
 
         :param event: any session event from this log.
         :returns: the derived message, or ``None`` when the event produces none.
         """
-        return derive_event_message(event)
+        return self._fold.project(event)
 
     def request_header(self) -> EpochHeader | None:
         """Read the header in force after the log's last ``request/header``.

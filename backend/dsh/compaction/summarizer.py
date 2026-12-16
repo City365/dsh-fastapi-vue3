@@ -288,7 +288,8 @@ def _finish_error(finish: Any) -> BaseException | None:
         failure = getattr(finish, "failure", None)
         message = getattr(failure, "message", "summarization call failed")
         code = getattr(failure, "code", "LLM_ERROR")
-        return HarnessError(f"summarization failed: {message}", code)
+        return HarnessError(f"summarization failed: {message}", code,
+                            details={"offloadImages": getattr(failure, "offloadImages", None)})
     if kind == "max-tokens":
         return HarnessError(
             "summarization truncated at the token cap (incomplete checkpoint)", "MAX_TOKENS"

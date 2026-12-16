@@ -943,7 +943,7 @@ class AppState:
             cwd=workdir,
             sections=sections,
             include_environment=preset.includeRuntimeContext,
-            include_agent_instructions=preset.includeAgentInstructions,
+            include_agent_instructions=False,
         )
 
     def _filter_session_tools(self, session: Session, schemas: list[Any]) -> list[Any]:
@@ -1969,6 +1969,25 @@ class AppState:
                 )
 
             agent.request_context_provider = prepare_context
+        if hasattr(agent, "prepare_references"):
+            from dsh.context.session_reference import prepare
+            agent.prepare_references = lambda claimed: prepare(self, session, claimed)
+        preset = self._session_preset(session)
+        if (not self._is_employee_directory(session) and (preset is None or preset.includeAgentInstructions)
+                and hasattr(agent, "request_context_provider")):
+            from dsh.context.instruction_context import InstructionContext
+
+            instructions = InstructionContext(session, self.home)
+            session.instruction_context = instructions
+            runtime = agent.request_context_provider
+
+            def with_instructions(turn, step, claimed, first_attempt):
+                context_rows = instructions.messages()
+                if runtime:
+                    context_rows.extend(runtime(turn, step, claimed, first_attempt))
+                return context_rows
+
+            agent.request_context_provider = with_instructions
         wake_binder = getattr(agent, "set_wake_callback", None)
         if callable(wake_binder):
             wake_binder(lambda sid=session.id, ag=agent: self.start_turn(sid, ag))
@@ -3393,7 +3412,7 @@ def build_state(home: Path | None = None) -> AppState:
         registry=registry,
         provider=settings.provider,
         model=settings.model,
-        include_agent_instructions=True,
+        include_agent_instructions=False,
     )
     config = LoopConfig(model=settings.call_config())
     loop = AgentLoop(

@@ -277,6 +277,7 @@ class Agent:
         self._tool_filter = tool_filter
         self._dynamic_prompt_provider = dynamic_prompt_provider
         self._pre_step_provider = pre_step_provider
+        self.prepare_references: Callable | None = None
         self.request_context_provider: Callable[
             [int, int, Sequence[UserMessage], bool], Sequence[UserMessage]
         ] | None = None
@@ -631,7 +632,10 @@ class Agent:
                 if self._step == 0 and not claimed:
                     turn_ends = CompletedTurnEnd()
                     break
-                step_messages: list[UserMessage] = list(claimed)
+                try:
+                    step_messages = self.prepare_references(claimed) if self.prepare_references else list(claimed)
+                except HarnessError as error:
+                    raise _StreamFailure(LlmFailure(message=error.message, code=error.code)) from error
                 self._step = step
                 if self._pre_step_provider is not None:
                     try:
@@ -733,6 +737,12 @@ class Agent:
             try:
                 outcome = await self._stream(turn, step, schemas, supplemental_system=supplemental_system)
             except _StreamFailure as failure:
+                if failure.failure.code == "IMAGE_OFFLOAD_REQUIRED":
+                    from dsh.core.image_offload import offload_images
+
+                    self._check_aborted()
+                    if offload_images(self.session, self.session.surface.nodes, failure.failure.offloadImages):
+                        continue
                 # A provider-confirmed context overflow is retryable once the
                 # surface was genuinely reduced; the seam owns the retry budget
                 # and answers ``False`` when nothing changed.

@@ -320,6 +320,9 @@ class ToolPipeline:
             if spilled_paths:
                 meta = {**meta, "spilled": True, "spillPath": spilled_paths[0]}
 
+        instructions = getattr(exec_ctx.session, "instruction_context", None)
+        if instructions and not event.is_set() and name in ("read", "write", "edit"):
+            instructions.touch(parsed.get("path") or parsed.get("file_path"), exec_ctx.cwd)
         success = ToolExecutionSuccess(value=value, content=content, meta=meta)
         additional = exec_ctx.deferred_contexts or None
         if additional is not None:

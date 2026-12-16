@@ -441,10 +441,12 @@ class BasicCompactionEngine:
 
         :returns: the transaction collaborators.
         """
+        from dsh.core.image_offload import recover_summary_images
+
         return RegionDependencies(
             meter=self.meter,
             summarize=self._summarize,
-            recover=lambda error, agent, seqs, signal: False,
+            recover=recover_summary_images,
         )
 
     async def _summarize(self, input_: Any, agent: Any, signal: Any = None) -> Any:

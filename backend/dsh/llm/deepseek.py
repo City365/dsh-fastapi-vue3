@@ -370,6 +370,20 @@ class _Blocks:
         return index
 
 
+def _image_prefix_count(lengths: list[int]) -> int:
+    """Apply DSH's inline base64 budget in 20-image and 10 MiB quanta."""
+    quantum = 10 << 20
+    count = (max(0, len(lengths) - 600) + 19) // 20 * 20
+    excess = max(0, sum(lengths) - (20 << 20))
+    target = (excess + quantum - 1) // quantum * quantum
+    removed = 0
+    for index, length in enumerate(lengths):
+        if index >= count and (not target or removed > target):
+            return index
+        removed += length
+    return len(lengths)
+
+
 class DeepSeekAdapter:
     """DeepSeek chat-completions backend for one provider route."""
 
@@ -576,6 +590,17 @@ class DeepSeekAdapter:
             "stream_options": {"include_usage": True},
             "thinking": {"type": "disabled" if effort == "off" else "enabled"},
         }
+        lengths = []
+        for message in body["messages"]:
+            if isinstance(message.get("content"), list):
+                for part in message["content"]:
+                    if part.get("type") == "image_url":
+                        url = part["image_url"]["url"]
+                        lengths.append(len(url) - url.find(",") - 1)
+        count = _image_prefix_count(lengths)
+        if count:
+            raise HarnessError("DeepSeek inline image budget exceeded", "IMAGE_OFFLOAD_REQUIRED",
+                               details={"offloadImages": count})
         if effort != "off":
             body["output_config"] = {"effort": effort}
         if options.maxTokens is not None:

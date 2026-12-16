@@ -140,6 +140,21 @@ class _SourceBase(_Open):
     """A message source tag."""
 
 
+class InstructionSource(_SourceBase):
+    kind: Literal["agent-instructions"]
+    form: Literal["instructions"] = "instructions"
+    changes: list[dict[str, Any]] = Field(default_factory=list)
+    baseline: bool | None = None
+    baselineIdentity: str | None = None
+
+
+class ReferenceSource(_SourceBase):
+    kind: Literal["session-reference"]
+    form: Literal["recall"] = "recall"
+    version: int = 1
+    references: list[dict[str, Any]]
+
+
 class GoalSource(_SourceBase):
     kind: Literal["goal"] = "goal"
     goalId: str
@@ -275,6 +290,8 @@ MessageSource = Annotated[
     Union[
         UserSource,
         GoalSource,
+        InstructionSource,
+        ReferenceSource,
         ModelSource,
         ToolSource,
         SystemPromptSource,

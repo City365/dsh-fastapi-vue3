@@ -505,17 +505,18 @@ def _analyze_events(
             toks = _estimate_tokens(txt)
             src = msg.get("source") if isinstance(msg.get("source"), dict) else {}
             src_kind = str(src.get("kind") or "user")
-            if src_kind == "skill-catalog":
-                cum_skill += toks
-                injected_items.append(
-                    {
-                        "id": f"inj:{seq}",
-                        "seq": seq,
-                        "source": src_kind,
-                        "tokens": toks,
-                        "content": txt,
-                    }
-                )
+            if src_kind != "user":
+                if src_kind in ("skill-catalog", "skill-invocation"):
+                    cum_skill += toks
+                else:
+                    cum_injected += toks
+                injected_items.append({
+                    "id": f"inj:{seq}", "seq": seq, "source": src_kind, "tokens": toks, "content": txt,
+                })
+                context_events.append({
+                    "seq": seq, "kind": "inject", "label": "上下文注入", "detail": src_kind,
+                    "deltaTokens": toks, "turn": cur_turn, "step": cur_step, "time": ts,
+                })
                 continue
             user_inputs += 1
             cum_user += toks

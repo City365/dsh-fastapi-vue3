@@ -140,9 +140,9 @@ class SystemPromptAssembler:
                 from dsh.context.agent_instructions import load_agent_instructions
 
                 rendered = load_agent_instructions(effective_cwd)
-                if rendered.text:
+                if rendered:
                     by_name["context:agent-instructions"] = PromptSection(
-                        "context:agent-instructions", 500, rendered.text
+                        "context:agent-instructions", 500, rendered
                     )
             except Exception:  # noqa: BLE001 - unreadable workspace docs never block prompt assembly
                 pass

@@ -338,10 +338,10 @@ def derive_messages(events: Sequence[BaseModel]) -> list[Message]:
     :param events: session events in contiguous sequence order.
     :returns: derived messages in surface order.
     """
-    result = fold_surface(events)
-    return [message for message in (
-        derive_event_message(events[seq]) for seq in result.nodes
-    ) if message is not None]
+    fold = SurfaceFold()
+    for event in events:
+        fold.apply(event)
+    return fold.derive_messages()
 
 
 # ---------------------------------------------------------------------------
@@ -490,6 +490,23 @@ class SurfaceFold:
             return self._log[seq]
         return None
 
+    def project(self, event: BaseModel) -> Message | None:
+        """Apply durable image omissions without changing the stored attachment."""
+        seq = event.seq
+        message = derive_event_message(event)
+        indexes = self._offloaded_images.get(seq)
+        if message is not None and indexes:
+            image_index = 0
+            content = []
+            for block in message.content:
+                if isinstance(block, ImageBlock):
+                    if image_index in indexes:
+                        block = block.model_copy(update={"offloaded": True})
+                    image_index += 1
+                content.append(block)
+            message = message.model_copy(update={"content": content})
+        return message
+
     def derive_messages(self) -> list[Message]:
         """Project the current surface into model-visible messages.
 
@@ -497,18 +514,7 @@ class SurfaceFold:
         """
         messages: list[Message] = []
         for seq in self._nodes:
-            message = derive_event_message(self._log[seq])
-            indexes = self._offloaded_images.get(seq)
-            if message is not None and indexes:
-                image_index = 0
-                content = []
-                for block in message.content:
-                    if isinstance(block, ImageBlock):
-                        if image_index in indexes:
-                            block = block.model_copy(update={"offloaded": True})
-                        image_index += 1
-                    content.append(block)
-                message = message.model_copy(update={"content": content})
+            message = self.project(self._log[seq])
             if message is not None:
                 messages.append(message)
         return messages
